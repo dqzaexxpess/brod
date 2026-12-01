@@ -128,7 +128,9 @@ func (c *Core) startLoops(ctx context.Context) {
 	c.goLoop("netmode", func() { c.netModeLoop(ctx) })
 	if c.warpOn {
 		c.goLoop("warp", func() { c.warpLoop(ctx) })
-		c.goLoop("warp-auto", func() { c.warpAutoLoop(ctx) })
+		if !c.warpMasque() { // подбор профилей (адрес, порт, маска AWG) относится только к WireGuard
+			c.goLoop("warp-auto", func() { c.warpAutoLoop(ctx) })
+		}
 	}
 	c.goLoop("exit", func() { c.exitLoop(ctx) })
 	c.goLoop("targets", func() { c.targetLoop(ctx) })
@@ -167,6 +169,41 @@ func (c *Core) KickCheck() {
 	}
 }
 
+// Проверка узлов после обновления подписок (настройка check.after_refresh):
+//
+//	auto (по умолчанию, как было всегда) — после планового обновления ядро просит круг проверок; после ручного — нет;
+//	all — и после ручного обновления тоже;
+//	off — круг после обновления не запускается, узлы проверяет только обычный периодический проход (CheckInterval) и кнопка «Проверить».
+//
+// Круг один и тот же (CheckNow): отбор по истории и доле успеха класса (новые узлы без истории в него попадают), не больше CheckBatch
+// узлов за круг, не больше CheckParallel проб одновременно, свежие успехи и недавние провалы пропускаются. Второго конвейера нет.
+const (
+	SetCheckAfterRefresh  = "check.after_refresh"
+	CheckAfterRefreshAuto = "auto"
+	CheckAfterRefreshAll  = "all"
+	CheckAfterRefreshOff  = "off"
+)
+
+func checkAfterRefreshSetting(v string) error {
+	switch v {
+	case CheckAfterRefreshAuto, CheckAfterRefreshAll, CheckAfterRefreshOff:
+		return nil
+	}
+	return fmt.Errorf("%w: ожидается auto, all или off", ErrInvalid)
+}
+
+// checkAfterRefresh — нужно ли просить круг проверок после обновления подписок, начатого initiator'ом.
+func (c *Core) checkAfterRefresh(initiator string) bool {
+	v, _, _ := c.st.Setting(SetCheckAfterRefresh)
+	switch v {
+	case CheckAfterRefreshOff:
+		return false
+	case CheckAfterRefreshAll:
+		return true
+	}
+	return initiator == "auto"
+}
+
 func (c *Core) refreshLoop(ctx context.Context) {
 	timer := time.NewTimer(c.firstRefreshDelay())
 	defer timer.Stop()
@@ -184,7 +221,9 @@ func (c *Core) refreshLoop(ctx context.Context) {
 		if err != nil && ctx.Err() == nil && err != ErrBusy {
 			c.bus.Publish(store.Event{Kind: EvError, Initiator: "auto", Detail: "обновление подписок: " + err.Error()})
 		}
-		c.KickCheck()
+		if c.checkAfterRefresh("auto") {
+			c.KickCheck()
+		}
 		next := c.cfg.RefreshInterval
 		if mostlyFailed(rep) {
 			// большинство источников не загрузилось (сеть ещё не готова после загрузки системы, DNS отвечает REFUSED):

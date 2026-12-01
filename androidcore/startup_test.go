@@ -172,6 +172,27 @@ func TestEnsureWarpEarlyExits(t *testing.T) {
 	}
 }
 
+// Аккаунт только с блоком masque (WireGuard-часть не заведена): ensureWarp его не трогает и сеть не использует (блок masque не затирается
+// автоматической WireGuard-регистрацией), а Base-конфиг супервизора не навязывает транспорт: он берётся из настройки warp.transport.
+func TestEnsureWarpKeepsMasqueOnlyAccount(t *testing.T) {
+	dir := t.TempDir()
+	acc := filepath.Join(dir, "warp-account.json")
+	const body = `{"masque":{"id":"m1","private_key":"k","host":"162.159.198.2","addr_v4":"172.16.0.2"}}`
+	if err := os.WriteFile(acc, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ensureWarp(dir)
+	if b, _ := os.ReadFile(acc); string(b) != body {
+		t.Fatalf("аккаунт с блоком masque изменён: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "warp-register.try")); err == nil {
+		t.Fatal("создана метка попытки регистрации")
+	}
+	if cfg := supervisorConfig(dir, false, nil, nil); cfg.Base.WarpTransport != "" {
+		t.Fatalf("транспорт задан в конфиге Android: %q", cfg.Base.WarpTransport)
+	}
+}
+
 // openLog: журнал пишется в stateDir/core.log; файл больше 512 КБ при запуске урезается.
 func TestOpenLogTruncatesBigFile(t *testing.T) {
 	prevOut, prevFlags, prevPrefix := log.Writer(), log.Flags(), log.Prefix()
@@ -196,5 +217,26 @@ func TestOpenLogTruncatesBigFile(t *testing.T) {
 	b, _ = os.ReadFile(path)
 	if !strings.Contains(string(b), "метка-теста") || !strings.Contains(string(b), "вторая") {
 		t.Fatalf("журнал не дописан: %q", b)
+	}
+}
+
+func TestUpdatePlatformForTV(t *testing.T) {
+	for _, c := range []struct {
+		tv   bool
+		arch string
+		want string
+	}{{false, "arm64", ""}, {true, "arm64", "android-tv-arm64"}, {true, "arm", "android-tv-arm"}, {false, "arm", ""}} {
+		if got := updatePlatform(c.tv, c.arch); got != c.want {
+			t.Errorf("updatePlatform(%v,%s)=%q, ожидалось %q", c.tv, c.arch, got, c.want)
+		}
+	}
+	SetTVBuild(false)
+	if p := supervisorConfig(t.TempDir(), false, nil, &sender{}).Base.UpdatePlatform; p != "" {
+		t.Fatalf("телефон: ключ платформы %q должен быть пуст (выбирает ядро)", p)
+	}
+	SetTVBuild(true)
+	defer SetTVBuild(false)
+	if p := supervisorConfig(t.TempDir(), false, nil, &sender{}).Base.UpdatePlatform; p != tvPlatform() {
+		t.Fatalf("ТВ: %q", p)
 	}
 }

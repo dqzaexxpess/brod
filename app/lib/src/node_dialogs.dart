@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'model.dart';
+import 'widgets.dart';
 
 /// Переименовать любой узел (пустое название — вернуть адрес).
 Future<void> renameNodeDialog(BuildContext context, AppModel model, NodeDto n) async {
@@ -133,7 +134,7 @@ Future<void> chainDialog(BuildContext context, AppModel model) async {
               ]),
             const SizedBox(height: 10),
             TextField(controller: name, maxLength: 60, decoration: const InputDecoration(labelText: 'Название (необязательно)', isDense: true)),
-            TextField(controller: search, onChanged: (_) => setState(() {}), decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Найти узел', isDense: true)),
+            TextField(controller: search, onTapOutside: dropFocus, onChanged: (_) => setState(() {}), decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Найти узел', isDense: true)),
             Expanded(
               child: shown.isEmpty
                   ? const Center(child: Text('Подходящих узлов нет'))

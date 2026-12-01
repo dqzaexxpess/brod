@@ -37,9 +37,13 @@ type Config struct {
 	Now   func() time.Time // часы (тесты)
 	NetID func() string    // идентификатор сети (по умолчанию store.NetID)
 
-	TUN           TUNConfig     // режим TUN (по умолчанию выключен; см. tun.go)
-	Resolvectl    resolvectlRun // запуск resolvectl (тесты); nil = настоящий
-	RuleSetClient *http.Client  // HTTP-клиент обновления списков (тесты); nil = напрямую, затем через активный узел
+	QUICOpener string // QUIC Opener: off | auto | on (пусто = взять из настройки quic.opener); см. quicopener.go
+	// форма приманки Opener (настройки quic.opener_count, _len, _ttl); читаются из настроек вместе с QUICOpener, когда он пуст
+	QUICOpenerCount, QUICOpenerLen, QUICOpenerTTL int
+	TUN                                           TUNConfig     // режим TUN (по умолчанию выключен; см. tun.go)
+	tunMap                                        tunRuleMap    // где в таблице маршрута движка правила пользователя (заполняет engineConfig)
+	Resolvectl                                    resolvectlRun // запуск resolvectl (тесты); nil = настоящий
+	RuleSetClient                                 *http.Client  // HTTP-клиент обновления списков (тесты); nil = напрямую, затем через активный узел
 
 	// WARP (Cloudflare): endpoint поднимается в движке, если есть аккаунт. Файл — секрет (приватный ключ), права 0600.
 	WarpAccount     *warp.Account // готовый аккаунт (тесты); nil = читать из WarpAccountFile
@@ -50,6 +54,12 @@ type Config struct {
 	WarpMTU         uint32        // MTU (по умолчанию 1280)
 	WarpMaskHost    string        // домен маскировки (quic: SNI; по умолчанию www.google.com)
 	WarpBrowser     string        // chrome | firefox | curl (только quic)
+	WarpTransport   string        // wireguard (по умолчанию) | masque: что стоит под тегом «warp»
+	// параметры MASQUE (настройки warp.masque_*; пусто — умолчание аккаунта и движка)
+	WarpMasqueSNI   string
+	WarpMasqueVHTTP string // auto | h3 | h2
+	WarpMasqueHost  string
+	WarpMasquePort  uint16
 
 	// Хранение: без чистки база и лог растут без предела (проверки дают сотни тысяч строк в сутки).
 	ProbeRetention time.Duration // сколько хранить результаты проверок (по умолчанию 8 суток: окно истории 7)
@@ -75,18 +85,19 @@ type Config struct {
 	TGBatch      int
 	TGParallel   int
 	TGTimeout    time.Duration
-	TGProbe      func(ctx context.Context, p tgproxy.Proxy) tgproxy.Result // подмена в тестах
-	Exit         ExitFunc                                                  // проверка выхода узла: страна и «чистота» (тесты подменяют); nil = prober.Exit
-	YouTube      YouTubeFunc                                               // проверка YouTube при сборе сведений о выходе (тесты подменяют); nil = prober.L4YouTube
-	Speed        SpeedFunc                                                 // замер скорости узла (тесты подменяют); nil = prober.L3 на 2 МБ
-	SpeedBatch   int                                                       // сколько узлов замерять за круг (по умолчанию 4)
-	SpeedTTL     time.Duration                                             // через сколько замер устаревает (по умолчанию 6 ч)
-	UDPTTL       time.Duration                                             // то же для замера UDP («для звонков»; по умолчанию 6 ч)
-	ExitInterval time.Duration                                             // период фонового сбора сведений о выходах (по умолчанию 3 мин)
-	ExitBatch    int                                                       // сколько узлов за круг (по умолчанию 12)
-	ExitTTL      time.Duration                                             // через сколько сведения устаревают (по умолчанию 24 ч)
-	CheckTTL     time.Duration                                             // свежесть успешной проверки, до истечения которой узел не перепроверяется (по умолчанию 15 мин)
-	RetryAfter   time.Duration                                             // через сколько пробовать провалившийся узел снова (по умолчанию 2 ч)
+	TGProbe      func(ctx context.Context, p tgproxy.Proxy) tgproxy.Result       // подмена в тестах
+	Exit         ExitFunc                                                        // проверка выхода узла: страна и «чистота» (тесты подменяют); nil = prober.Exit
+	YouTube      YouTubeFunc                                                     // проверка YouTube при сборе сведений о выходе (тесты подменяют); nil = prober.L4YouTube
+	ServiceCheck func(ctx context.Context, p *engine.Probe) prober.ServiceReport // проверка сервисов через активный выход (тесты подменяют); nil = prober.ServiceCheck
+	Speed        SpeedFunc                                                       // замер скорости узла (тесты подменяют); nil = prober.L3 на 2 МБ
+	SpeedBatch   int                                                             // сколько узлов замерять за круг (по умолчанию 4)
+	SpeedTTL     time.Duration                                                   // через сколько замер устаревает (по умолчанию 6 ч)
+	UDPTTL       time.Duration                                                   // то же для замера UDP («для звонков»; по умолчанию 6 ч)
+	ExitInterval time.Duration                                                   // период фонового сбора сведений о выходах (по умолчанию 3 мин)
+	ExitBatch    int                                                             // сколько узлов за круг (по умолчанию 12)
+	ExitTTL      time.Duration                                                   // через сколько сведения устаревают (по умолчанию 24 ч)
+	CheckTTL     time.Duration                                                   // свежесть успешной проверки, до истечения которой узел не перепроверяется (по умолчанию 15 мин)
+	RetryAfter   time.Duration                                                   // через сколько пробовать провалившийся узел снова (по умолчанию 2 ч)
 
 	NetInterval time.Duration // период опроса смены сети (по умолчанию 3 с); при рабочей подписке netlink опрос в 10 раз реже (страховка)
 	NoNetlink   bool          // не подписываться на netlink (тесты с подменой NetID)
@@ -95,7 +106,9 @@ type Config struct {
 	// nil — сеть считается безлимитной (Linux, Windows).
 	Metered func() bool
 
-	WarpScanProbe func(ctx context.Context, p WarpProfile) prober.Result // подмена проверки профиля WARP (тесты); nil — проба через движок
+	QUICAttempt     func(ctx context.Context, o engine.OpenerOptions, n store.NodeRec, timeout time.Duration) QUICAttempt // подмена одной попытки замера QUIC Opener (тесты); nil — временный движок
+	WarpMasqueProbe func(ctx context.Context, acc *warp.Account, o warp.MasqueOptions) prober.Result                      // подмена пробы MASQUE (тесты); nil — проба через движок
+	WarpScanProbe   func(ctx context.Context, p WarpProfile) prober.Result                                                // подмена проверки профиля WARP (тесты); nil — проба через движок
 
 	// Автопоиск источников (discover.go). Все поля, кроме DiscoverInterval, нужны тестам; по умолчанию поиск идёт на raw.githubusercontent.com.
 	DiscoverInterval time.Duration                                            // период автоматического прохода (по умолчанию сутки)
@@ -108,6 +121,10 @@ type Config struct {
 	// OnWarpProfile вызывается, когда подбор выбрал и сохранил новый профиль WARP: ядро читает параметры при создании, поэтому владелец ядра
 	// (супервизор) пересоздаёт его. Вызывается в отдельной горутине.
 	OnWarpProfile func()
+	// OnNodeChanged вызывается, когда обновление подписки изменило параметры узла, зарегистрированного в движке (активного или узла цели):
+	// владелец ядра пересоздаёт его (nodedrift.go). Вызывается в отдельной горутине; не чаще NodeRestartMin.
+	OnNodeChanged  func()
+	NodeRestartMin time.Duration // минимум между такими перезапусками (по умолчанию 5 минут)
 
 	NetModeProbe func(ctx context.Context, url string) bool // подмена проверки достижимости адреса (тесты); nil — прямой HTTPS-запрос
 
@@ -253,6 +270,9 @@ func (c *Config) defaults() error {
 		c.YouTube = func(ctx context.Context, _ store.NodeRec, p *engine.Probe) prober.Result {
 			return prober.L4YouTube(ctx, p)
 		}
+	}
+	if c.ServiceCheck == nil {
+		c.ServiceCheck = prober.ServiceCheck
 	}
 	if c.Speed == nil {
 		c.Speed = func(ctx context.Context, _ store.NodeRec, p *engine.Probe) prober.Result {
@@ -419,7 +439,7 @@ func engineConfig(c *Config, user, pass string, acc *warp.Account) ([]byte, erro
 		"route": map[string]any{"final": OutApp},
 	}
 	if c.TUN.Enabled {
-		applyTUN(cfg, c.TUN)
+		c.tunMap = applyTUN(cfg, c.TUN)
 	} else if runtime.GOOS == "android" {
 		// без TUN движок берёт DNS из /etc/resolv.conf, а на Android его нет: запросы шли бы на [::1]:53 и не работали (ни имена узлов, ни WARP)
 		// вместо прямого DNS сети движок получает локальный сервер с запасным путём через DoH: на сетях со сломанным DNS (пустые ответы, молчание)
@@ -432,7 +452,15 @@ func engineConfig(c *Config, user, pass string, acc *warp.Account) ([]byte, erro
 			cfg["route"].(map[string]any)["default_domain_resolver"] = "local"
 		}
 	}
-	if acc != nil {
+	if blk := engine.OpenerLXBlockOpts(engine.OpenerOptions{Mode: c.QUICOpener, Count: c.QUICOpenerCount, Length: c.QUICOpenerLen, TTL: c.QUICOpenerTTL}); blk != nil {
+		cfg["lx"] = blk // QUIC Opener: настройка quic.opener (opener.go)
+	}
+	if acc != nil && WarpTransportOf(c.WarpTransport) == WarpTransportMasque {
+		// MASQUE — outbound, не endpoint, но на него ссылаются так же: тег «warp» (detour цепочек, Existing, цели)
+		if ob := acc.MasqueOutbound(c.masqueOptions(OutWarp)); ob != nil {
+			cfg["outbounds"] = append(cfg["outbounds"].([]any), ob)
+		}
+	} else if acc != nil {
 		mask := c.WarpMask
 		if mask == "none" {
 			mask = ""
@@ -465,7 +493,7 @@ func loadWarpAccount(c *Config) (*warp.Account, error) {
 		return nil, err
 	}
 	var acc warp.Account
-	if err := json.Unmarshal(b, &acc); err != nil || acc.PrivateKey == "" || acc.PeerPublicKey == "" {
+	if err := json.Unmarshal(b, &acc); err != nil || (!acc.HasWireGuard() && !acc.HasMasque()) {
 		return nil, fmt.Errorf("%s: неверный файл аккаунта WARP", c.WarpAccountFile)
 	}
 	if st, err := os.Stat(c.WarpAccountFile); err == nil && st.Mode().Perm()&0o077 != 0 {

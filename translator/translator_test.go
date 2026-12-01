@@ -319,7 +319,10 @@ func TestToLinkRoundTrip(t *testing.T) {
 		}())
 	}
 	if _, err := ToLink(map[string]any{"type": "wireguard", "server": "x", "server_port": 1}, ""); err == nil {
-		t.Error("для wireguard ссылка не поддерживается")
+		t.Error("для wireguard без пиров ссылка не собирается")
+	}
+	if _, err := ToLink(map[string]any{"type": "anytls", "server": "x", "server_port": 1}, ""); err == nil {
+		t.Error("для anytls ссылка не поддерживается")
 	}
 }
 

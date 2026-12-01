@@ -1,0 +1,124 @@
+diff --git a/common/lxdatagram/decoy.go b/common/lxdatagram/decoy.go
+index dcb841e..e7dcb41 100644
+--- a/common/lxdatagram/decoy.go
++++ b/common/lxdatagram/decoy.go
+@@ -21,6 +21,7 @@ package lxdatagram
+ // seam that opens it.
+ 
+ import (
++	"crypto/rand"
+ 	"net"
+ 	"time"
+ 
+@@ -90,8 +91,13 @@ func GuardQUIC(attempt *lxsniffguard.Attempt, dialled any, record *adapter.Carri
+ 	}
+ 	handshake := &QUICHandshake{attempt: attempt}
+ 	handshake.decision = attempt.Decide(lxsniffguard.ProtoQUIC, GuardPath(dialled, record), true)
+-	if handshake.decision.Protect && handshake.decision.Method == option.LXSniffGuardQUICDecoy {
+-		WriteSniffDecoy(conn, logger)
++	if handshake.decision.Protect {
++		switch handshake.decision.Method {
++		case option.LXSniffGuardQUICDecoy:
++			WriteSniffDecoy(conn, logger)
++		case option.LXSniffGuardQUICDecoyV2:
++			WriteSniffDecoyV2(conn, logger)
++		}
+ 	}
+ 	if attempt.Method(lxsniffguard.ProtoQUIC) == option.LXSniffGuardDelay {
+ 		// Watched with or without protection: a ClientHello in one Initial
+@@ -129,3 +135,43 @@ func (h *QUICHandshake) Report(ok bool) {
+ 	}
+ 	h.attempt.Report(ok)
+ }
++
++// quicV2Decoy is the length of the quic.decoy_quic_v2 datagram: the 1200 bytes
++// a client Initial is padded to (RFC 9000 §14.1), so the datagram passes for a
++// real first flight of a handshake.
++const quicV2Decoy = 1200
++
++// SniffDecoyV2 builds a datagram that looks like the client Initial of QUIC
++// version 2 (RFC 9369): long header, fixed bit, Initial type bits of v2, the
++// version 0x6b3343cf, a random 8-byte destination connection id, empty source
++// id and token, a random body. It is not protected by any key, so a server
++// cannot decrypt it and drops it; a filter that matches QUIC v1 only (the TSPU
++// rule reported in net4people/bbs#108: payload over 1000 bytes, bytes 1..4 equal
++// 00 00 00 01) does not recognise it, and one that classifies a flow by its
++// first datagram sees a QUIC flow it has no rule for.
++func SniffDecoyV2() []byte {
++	b := make([]byte, quicV2Decoy)
++	_, _ = rand.Read(b)
++	b[0] = 0xd0 | (b[0] & 0x03) // long header, fixed bit, v2 Initial type (01), random packet-number length
++	b[1], b[2], b[3], b[4] = 0x6b, 0x33, 0x43, 0xcf
++	b[5] = 8  // destination connection id length
++	b[14] = 0 // source connection id length
++	b[15] = 0 // token length
++	// the length field (two-byte varint) covers the rest of the datagram
++	n := quicV2Decoy - 18
++	b[16], b[17] = 0x40|byte(n>>8), byte(n)
++	return b
++}
++
++// WriteSniffDecoyV2 sends the version-2 decoy like WriteSniffDecoy sends the byte.
++func WriteSniffDecoyV2(conn net.Conn, logger logger.Logger) {
++	_, err := conn.Write(SniffDecoyV2())
++	if logger == nil {
++		return
++	}
++	if err != nil {
++		logger.Debug("sniff decoy (QUIC v2) not sent: ", err)
++	} else {
++		logger.Trace("sniff decoy (QUIC v2) sent ahead of the QUIC Initial")
++	}
++}
+diff --git a/common/lxdatagram/decoy_v2_test.go b/common/lxdatagram/decoy_v2_test.go
+new file mode 100644
+index 0000000..c3cd336
+--- /dev/null
++++ b/common/lxdatagram/decoy_v2_test.go
+@@ -0,0 +1,23 @@
++package lxdatagram
++
++import (
++	"bytes"
++	"testing"
++)
++
++func TestSniffDecoyV2Shape(t *testing.T) {
++	b := SniffDecoyV2()
++	if len(b) != 1200 || b[0]&0xf0 != 0xd0 || !bytes.Equal(b[1:5], []byte{0x6b, 0x33, 0x43, 0xcf}) {
++		t.Fatalf("bad decoy header: len=%d % x", len(b), b[:8])
++	}
++	// must not match the v1 rule: bytes 1..4 == 00 00 00 01
++	if bytes.Equal(b[1:5], []byte{0, 0, 0, 1}) {
++		t.Fatal("matches QUIC v1")
++	}
++	if b[5] != 8 || b[14] != 0 || b[15] != 0 || int(b[16]&0x3f)<<8|int(b[17]) != 1200-18 {
++		t.Fatalf("bad ids/length: % x", b[:18])
++	}
++	if bytes.Equal(SniffDecoyV2(), b) {
++		t.Fatal("decoy is not random")
++	}
++}
+diff --git a/option/lx_sniff_guard.go b/option/lx_sniff_guard.go
+index 8753d7b..d7cc544 100644
+--- a/option/lx_sniff_guard.go
++++ b/option/lx_sniff_guard.go
+@@ -26,7 +26,8 @@ const (
+ 	LXSniffGuardTLSRecordFragment = "record_fragment"
+ 	LXSniffGuardTLSFragment       = "fragment"
+ 	LXSniffGuardQUICDecoy         = "decoy_first_byte"
+-	LXSniffGuardDelay             = "delay" // shared by tls and quic
++	LXSniffGuardQUICDecoyV2       = "decoy_quic_v2" // a full-size long-header datagram of QUIC version 2 (RFC 9369) with a random body
++	LXSniffGuardDelay             = "delay"         // shared by tls and quic
+ 	LXSniffGuardOff               = "off"
+ 
+ 	LXSniffGuardDirect   = "direct" // map key of the direct path
+@@ -39,7 +40,7 @@ const LXSniffGuardDefaultDelay = 300 * time.Millisecond
+ 
+ var (
+ 	lxSniffGuardTLSMethods  = []string{LXSniffGuardTLSRecordFragment, LXSniffGuardTLSFragment, LXSniffGuardDelay, LXSniffGuardOff}
+-	lxSniffGuardQUICMethods = []string{LXSniffGuardQUICDecoy, LXSniffGuardDelay, LXSniffGuardOff}
++	lxSniffGuardQUICMethods = []string{LXSniffGuardQUICDecoy, LXSniffGuardQUICDecoyV2, LXSniffGuardDelay, LXSniffGuardOff}
+ 	lxSniffGuardStates      = []string{LXSniffGuardNever, LXSniffGuardClean, LXSniffGuardSuspect}
+ 	// lxSniffGuardGroupTypes can be neither a protected node type nor a
+ 	// carrier type: a group is always resolved to the member it picked.

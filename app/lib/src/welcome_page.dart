@@ -117,17 +117,20 @@ class _WelcomeFlowState extends State<WelcomeFlow> {
     final cs = Theme.of(context).colorScheme;
     final s = m.warpState;
     final enabled = s?.enabled ?? m.status?.warpEnabled == true;
+    final ready = s != null && (s.isMasque ? s.hasMasque : s.enabled);
     final down = s?.down == true;
-    final scanning = m.warpScanning || s?.scanning == true;
-    final (IconData icon, String text, Color color) = switch ((s == null, enabled, down)) {
+    final scanning = m.warpScanning || s?.scanning == true || m.masquePicking;
+    final mode = switch (s?.mode) { 'masque' => 'MASQUE', 'awg' => 'AmneziaWG', _ => 'WireGuard' };
+    final (IconData icon, String text, Color color) = switch ((s == null, ready, down)) {
       (true, _, _) => (Icons.hourglass_empty, 'Проверяю…', cs.onSurfaceVariant),
       (_, false, _) => (Icons.cloud_off, 'Аккаунт WARP не создался (нет связи с Cloudflare). Проверки будут идти напрямую, и живыми окажется очень мало узлов.', cs.error),
-      (_, _, true) => (Icons.cloud_off, 'WARP не отвечает в вашей сети. Пока он не заработает, живыми будут около 1% узлов.', cs.error),
-      _ => (Icons.cloud_done_outlined, 'WARP работает: аккаунт создан автоматически, проверки идут через него.', cs.primary),
+      (_, _, true) => (Icons.cloud_off, 'WARP ($mode) не отвечает в вашей сети. Пока он не заработает, живыми будут около 1% узлов.', cs.error),
+      _ => (Icons.cloud_done_outlined, 'WARP работает, режим $mode: аккаунт создан автоматически, проверки идут через него.', cs.primary),
     };
+    final result = m.warpScanResults;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       _head(context, Icons.cloud_outlined, 'Cloudflare WARP'),
-      const Text('Напрямую большинство узлов недоступно: сеть их режет. Через WARP живых узлов заметно больше, поэтому Brod ходит к узлам цепочкой «WARP → узел». Регистрироваться самому не нужно: аккаунт создаётся при первом запуске.'),
+      const Text('Напрямую большинство узлов недоступно: сеть их режет. Через WARP живых узлов заметно больше, поэтому Brod проверяет узлы через него. Регистрироваться самому не нужно: аккаунт создаётся при первом запуске.'),
       const SizedBox(height: 16),
       Card.filled(
         child: Padding(
@@ -140,12 +143,13 @@ class _WelcomeFlowState extends State<WelcomeFlow> {
         ),
       ),
       const SizedBox(height: 12),
-      if (s != null && (!enabled || down)) ...[
-        if (enabled)
+      if (s != null && (!ready || down)) ...[
+        if (s.isMasque ? s.hasMasque : enabled)
           FilledButton.icon(
+            key: const Key('welcome-warp-pick'),
             icon: scanning ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.travel_explore),
-            label: Text(scanning ? 'Подбираю… (до нескольких минут)' : 'Подобрать для этой сети'),
-            onPressed: scanning ? null : m.scanWarp,
+            label: Text(scanning ? 'Подбираю… (до нескольких минут)' : 'Подобрать под мою сеть'),
+            onPressed: scanning ? null : (s.isMasque ? m.pickWarpMasque : m.scanWarp),
           )
         else
           FilledButton.icon(
@@ -154,7 +158,9 @@ class _WelcomeFlowState extends State<WelcomeFlow> {
             onPressed: m.warpBusy ? null : () async { await m.warpRegister(); await m.loadWarp(); },
           ),
         const SizedBox(height: 8),
-        Text('Подбор пробует другие адреса, порты и маскировки WARP и запоминает рабочий вариант для этой сети. Позже его можно повторить в Настройках → Cloudflare WARP.', style: Theme.of(context).textTheme.bodySmall),
+        if (!scanning && result != null && result.isNotEmpty && !result.any((r) => r.ok))
+          Text('Для этой сети ничего не нашлось. Можно выбрать другой режим (WireGuard, AmneziaWG, MASQUE) в Настройках → Cloudflare WARP.', key: const Key('welcome-warp-none'), style: TextStyle(color: cs.error)),
+        Text('Подбор перебирает адреса, порты и маскировки (для MASQUE адреса и версии HTTP), лучший вариант применяет сам и запоминает для этой сети. Режим и ручные параметры можно сменить позже в Настройках → Cloudflare WARP.', style: Theme.of(context).textTheme.bodySmall),
       ],
     ]);
   }

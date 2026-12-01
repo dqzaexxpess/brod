@@ -220,6 +220,9 @@ func (s *Supervisor) start(on bool) error {
 	if cc.OnWarpProfile == nil {
 		cc.OnWarpProfile = func() { _, _ = s.Restart() } // подбор нашёл профиль WARP под сеть: параметры читаются при создании ядра
 	}
+	if cc.OnNodeChanged == nil {
+		cc.OnNodeChanged = func() { _, _ = s.Restart() } // подписка заменила параметры выбранного узла: ядро читает их при создании
+	}
 	c, err := s.cfg.NewCore(cc)
 	if err != nil {
 		return err

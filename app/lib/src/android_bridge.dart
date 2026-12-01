@@ -8,6 +8,14 @@ class AppInfo {
   final String label;
 }
 
+/// Ошибка Kotlin-слоя с текстом для пользователя.
+class AndroidCoreException implements Exception {
+  const AndroidCoreException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
 /// Мост к Kotlin-слою Android (канал dev.godbtw.brod/core): ядро brodd встроено в процесс, VPN даёт VpnService, остальное — системные окна.
 class AndroidCore {
   static const _ch = MethodChannel('dev.godbtw.brod/core');
@@ -23,11 +31,36 @@ class AndroidCore {
     });
   }
 
+  /// Акцентный цвет системы (Material You, Android 12+) как ARGB; null — система его не даёт или канал не ответил.
+  static Future<int?> systemAccent() async {
+    try {
+      return await _ch.invokeMethod<int>('systemAccent');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Устройство — телевизор (Android TV): интерфейс под пульт. Ошибка канала (старый хост, тест) — не телевизор.
+  static Future<bool> isTv() async {
+    try {
+      return await _ch.invokeMethod<bool>('isTv') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Запускает встроенное ядро и возвращает путь unix-сокета API.
   static Future<String> start() async => (await _ch.invokeMethod<String>('start'))!;
 
   /// Запрашивает у системы разрешение на VPN (окно «Запрос на подключение»); true — выдано.
-  static Future<bool> prepareVpn() async => await _ch.invokeMethod<bool>('prepareVpn') ?? false;
+  static Future<bool> prepareVpn() async {
+    try {
+      return await _ch.invokeMethod<bool>('prepareVpn') ?? false;
+    } on PlatformException catch (e) {
+      if (e.code != 'novpndialog') rethrow;
+      throw AndroidCoreException('На этом устройстве нет системного окна разрешения VPN (бывает на ТВ-приставках). Разрешение можно выдать с компьютера: adb shell appops set dev.godbtw.brod ACTIVATE_VPN allow');
+    }
+  }
 
   /// Запускаемые приложения (по названию).
   static Future<List<AppInfo>> listApps() async {

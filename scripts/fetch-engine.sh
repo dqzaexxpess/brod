@@ -17,13 +17,24 @@ if [ ! -d "$DIR/.git" ]; then
 fi
 [ "$(git -C "$DIR" rev-parse HEAD)" = "$COMMIT" ] || { echo "ожидался коммит $COMMIT, а в $DIR $(git -C "$DIR" rev-parse HEAD)"; exit 1; }
 git -C "$DIR" submodule update --init --depth 1 submodules/wireguard-go submodules/sing-tun submodules/gvisor submodules/utls
+# Журнал наложенных патчей: патч, чьи строки позже правит другой патч (0015 меняет то, что добавил 0014), перестаёт проходить проверку «обратным
+# наложением», и без журнала скрипт принял бы его за неналоженный и упал. Журнал только дополняет проверку: патч, который накладывается вперёд, считается
+# неналоженным независимо от записи (дерево могли откатить).
+JOURNAL="$DIR/.git/brod-applied-patches"
 for p in patches/lx/*.patch; do
+  name=$(basename "$p")
   if git -C "$DIR" apply --check -R "../../../$p" 2>/dev/null; then
     echo "уже применён: $p"
-  else
-    # не «&& echo»: под set -e левая часть списка отказ не прерывает, и патч, переставший накладываться (смена тега), пропускался молча
+    grep -qxF "$name" "$JOURNAL" 2>/dev/null || echo "$name" >> "$JOURNAL"
+  elif git -C "$DIR" apply --check "../../../$p" 2>/dev/null; then
     git -C "$DIR" apply "../../../$p" || { echo "патч не накладывается: $p" >&2; exit 1; }
     echo "применён: $p"
+    grep -qxF "$name" "$JOURNAL" 2>/dev/null || echo "$name" >> "$JOURNAL"
+  elif grep -qxF "$name" "$JOURNAL" 2>/dev/null; then
+    echo "уже применён (его строки изменил более поздний патч): $p"
+  else
+    echo "патч не накладывается: $p" >&2
+    exit 1
   fi
 done
 # коммит движка сверен выше, но лишние локальные правки в дереве сверкой коммита не видны: изменённые отслеживаемые файлы (в самом дереве

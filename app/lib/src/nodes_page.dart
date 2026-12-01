@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerScrollEvent;
 import 'package:flutter/material.dart';
 
 import 'api.dart';
@@ -82,6 +83,7 @@ class _NodesPageState extends State<NodesPage> {
               Expanded(
                 child: TextField(
                   controller: _search,
+                  onTapOutside: dropFocus,
                   decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Поиск: адрес, название, протокол', isDense: true),
                   onChanged: (v) => m.setNodeView(query: v),
                 ),
@@ -122,28 +124,56 @@ class _NodesPageState extends State<NodesPage> {
           ),
           SizedBox(
             height: 48,
-            child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+            // на ПК ряд фильтров не помещается в окно по умолчанию, а мышь и колесо его не прокручивали: разрешаем перетаскивание мышью и
+            // колесо (вертикальное колесо двигает ряд, у горизонтального колеса свой жест); без этого «YouTube» и «Страна» были недоступны
+            child: ScrollConfiguration(
+              behavior: ScrollConfiguration.of(context).copyWith(dragDevices: {PointerDeviceKind.touch, PointerDeviceKind.mouse, PointerDeviceKind.trackpad, PointerDeviceKind.stylus}),
+              child: _WheelToHorizontal(builder: (ctl) => ListView(controller: ctl, scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: PopupMenuButton<String>(
+                  key: const Key('source-filter'),
+                  tooltip: 'Мои подписки и серверы',
+                  onSelected: (v) => m.setSourceFilter(v.isEmpty ? null : v), // '' вместо null: null у PopupMenuButton считается отменой, и «Все узлы» не работали
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(value: '', child: Text('Все узлы')),
+                    const PopupMenuItem(value: AppModel.ownSourceName, child: Text('Мои серверы и цепочки')),
+                    for (final s in m.userSources) PopupMenuItem(value: s.name, child: Text('${s.title.isNotEmpty ? s.title : s.host} · ${s.present}')),
+                  ],
+                  child: Chip(
+                    avatar: const Icon(Icons.rss_feed, size: 18),
+                    label: Text(m.activeSourceFilter == null ? 'Все узлы' : _sourceLabel(m, m.activeSourceFilter!)),
+                    deleteIcon: m.activeSourceFilter == null ? const Icon(Icons.arrow_drop_down, size: 18) : const Icon(Icons.close, size: 18),
+                    onDeleted: m.activeSourceFilter == null ? null : () => m.setSourceFilter(null),
+                    backgroundColor: m.activeSourceFilter == null ? null : cs.secondaryContainer,
+                  ),
+                ),
+              ),
               _chip('Живые', m.aliveOnly, (v) => m.setNodeView(alive: v)),
               _chip('★ Избранные', m.favOnly, (v) => m.setNodeView(fav: v)),
               _chip('YouTube', m.youtubeOnly, (v) => m.setNodeView(youtube: v)),
               if (m.countries.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
-                  child: PopupMenuButton<String?>(
+                  // «Все страны» ведёт на значение '': у PopupMenuButton выбор пункта со значением null считается отменой меню и onSelected не вызывается,
+                  // поэтому сброс фильтра страны (после выбора, например, России) не срабатывал
+                  child: PopupMenuButton<String>(
                     tooltip: 'Страна выхода',
-                    onSelected: m.setCountry,
+                    onSelected: (v) => m.setCountry(v.isEmpty ? null : v),
                     itemBuilder: (_) => [
-                      const PopupMenuItem(value: null, child: Text('Все страны')),
+                      const PopupMenuItem(value: '', child: Text('Все страны')),
                       for (final e in m.countries) PopupMenuItem(value: e.key, child: Text('${flagOf(e.key)}  ${countryName(e.key)} · ${e.value}')),
                     ],
                     child: Chip(
                       avatar: const Icon(Icons.public, size: 18),
                       label: Text(m.countryFilter == null ? 'Страна' : '${flagOf(m.countryFilter!)} ${countryName(m.countryFilter!)}'),
+                      deleteIcon: m.countryFilter == null ? const Icon(Icons.arrow_drop_down, size: 18) : const Icon(Icons.close, size: 18),
+                      onDeleted: m.countryFilter == null ? null : () => m.setCountry(null),
                       backgroundColor: m.countryFilter == null ? null : cs.secondaryContainer,
                     ),
                   ),
                 ),
-            ]),
+            ]))),
           ),
           if (m.measure.running) _measureBar(context, m) else if (m.selecting) _selectBar(context, m),
           _activityBar(context, m),
@@ -297,6 +327,14 @@ class _NodesPageState extends State<NodesPage> {
     );
   }
 
+  String _sourceLabel(AppModel m, String name) {
+    if (name == AppModel.ownSourceName) return 'Мои серверы и цепочки';
+    for (final s in m.userSources) {
+      if (s.name == name) return s.title.isNotEmpty ? s.title : s.host;
+    }
+    return name;
+  }
+
   Widget _chip(String label, bool on, ValueChanged<bool> f) => Padding(padding: const EdgeInsets.only(right: 8), child: FilterChip(label: Text(label), selected: on, onSelected: f));
 
   Widget _warpTile(BuildContext context, AppModel m, bool active) {
@@ -394,13 +432,22 @@ class NodeTile extends StatelessWidget {
     return 'проверен ${d.inDays} дн назад';
   }
 
+  /// Хвост строки «проверен …». «не проверен» пишется только когда замеров нет вовсе: рядом с таблеткой пинга, скорости, звонков или
+  /// страны он противоречил бы им (замер был, просто успешной проверки в текущей сети — l2At — нет). Иначе null: хвоста нет.
+  static String? checkedTail(NodeDto n) {
+    if (n.l2At != null) return ago(n.l2At);
+    final measured = n.latencyMs > 0 || n.speedKBps > 0 || n.udp.isNotEmpty || n.exit != null;
+    return measured ? null : ago(null);
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final busy = model.nodeBusy == node.id;
+    final tail = checkedTail(node);
     final line = node.isChain
-        ? 'цепочка из ${node.chain.length}${node.label.isNotEmpty ? ' · ${node.address}' : ''} · ${ago(node.l2At)}'
-        : '${node.proto}${node.label.isNotEmpty ? ' · ${node.address}' : ''} · ${ago(node.l2At)}';
+        ? 'цепочка из ${node.chain.length}${node.label.isNotEmpty ? ' · ${node.address}' : ''}${tail == null ? '' : ' · $tail'}'
+        : '${node.proto}${node.label.isNotEmpty ? ' · ${node.address}' : ''}${tail == null ? '' : ' · $tail'}';
     return ListTile(
       selected: active,
       dense: compact,
@@ -479,4 +526,35 @@ class NodeTile extends StatelessWidget {
       ]),
     );
   }
+}
+
+/// Колесо мыши двигает горизонтальный ряд (на ПК у ряда фильтров нет полосы прокрутки, а боковое колесо есть не у всех мышей).
+class _WheelToHorizontal extends StatefulWidget {
+  const _WheelToHorizontal({required this.builder});
+
+  final Widget Function(ScrollController controller) builder;
+
+  @override
+  State<_WheelToHorizontal> createState() => _WheelToHorizontalState();
+}
+
+class _WheelToHorizontalState extends State<_WheelToHorizontal> {
+  final _ctl = ScrollController();
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+        onPointerSignal: (e) {
+          if (e is! PointerScrollEvent || !_ctl.hasClients) return;
+          final d = e.scrollDelta.dx != 0 ? e.scrollDelta.dx : e.scrollDelta.dy;
+          final pos = _ctl.position;
+          _ctl.jumpTo((_ctl.offset + d).clamp(pos.minScrollExtent, pos.maxScrollExtent));
+        },
+        child: widget.builder(_ctl),
+      );
 }

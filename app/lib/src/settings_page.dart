@@ -9,6 +9,8 @@ import 'apps_page.dart';
 import 'model.dart';
 import 'platform_text.dart';
 import 'own_page.dart';
+import 'color_picker.dart';
+import 'dns_servers.dart';
 import 'prefs.dart';
 import 'report_page.dart';
 import 'rules_page.dart';
@@ -125,12 +127,15 @@ class _SettingsPageState extends State<SettingsPage> {
     return [
       const SearchEntry('Автоподключение VPN', 'connection', 'запуск после перезагрузки включать сам постоянный vpn always-on автозапуск vpn', id: 'autoconnect'),
       const SearchEntry('Если выход перестал отвечать', 'connection', 'автозамена узла переключать сам предложить сменить деградация сбой узел умер автопереключение', id: 'degrade'),
+      const SearchEntry('Не переключаться автоматически на узлы в России', 'connection', 'россия рф ru российский узел автопереключение автозамена выход в россии не выбирать автоматически', id: 'avoidru'),
       const SearchEntry('Киллсвитч', 'connection', 'защита от утечек блокировка интернета без vpn kill switch утечка обрыв', id: 'killswitch'),
       if (android) const SearchEntry('Работа в фоне', 'connection', 'батарея экономия энергии оптимизация не убивать приложение фон не выгружать', id: 'battery'),
       const SearchEntry('Правила маршрутизации', 'routing', 'что через vpn напрямую блокировать профили домены маршруты split правила', id: 'rules', page: true),
       if (android) const SearchEntry('VPN для приложений', 'routing', 'приложения исключить только выбранные раздельное туннелирование список приложений', id: 'apps', page: true),
       const SearchEntry('Свои списки', 'routing', 'rule-set наборы правил подписка на список адресов', id: 'usersets', page: true),
+      const SearchEntry('DNS-серверы через туннель', 'routing', 'dns днс серверы несколько параллельно doh резолвер первый ответ dns.servers', id: 'dnsservers', page: true),
       if (!android) const SearchEntry('Быстрый DNS (FakeIP)', 'routing', 'dns fakeip днс ускорение эксперимент', id: 'fakeip'),
+      const SearchEntry('QUIC Opener', 'routing', 'quic opener обход блокировки по первому пакету hysteria2 hy2 tuic приманка decoy блокировка udp замер проверить на моей сети лучший применить', id: 'quicopener', page: true),
       const SearchEntry('Раздавать прокси в локальную сеть', 'routing', 'lan телевизор консоль второй компьютер socks http прокси для других устройств раздача логин пароль', id: 'lanproxy'),
       const SearchEntry('Списки блокировок', 'routing', 'заблокированное в рф банки только внутри рф обновить rule-set', id: 'blocklists'),
       // действия из меню узла (⋮ у узла в списке): поиск ведёт на вкладку «Узлы» и подсказывает, где они
@@ -145,6 +150,7 @@ class _SettingsPageState extends State<SettingsPage> {
       const SearchEntry('Мои серверы', 'nodes', 'свой сервер ссылка vless vmess trojan shadowsocks wireguard добавить вставить', id: 'own', page: true),
       const SearchEntry('Собрать цепочку прокси', 'nodes', 'цепочка хоп hop несколько узлов подряд двойной прокси каскад', id: 'chain', page: true),
       const SearchEntry('Источники подписок', 'nodes', 'подписка subscription url список узлов квота трафик срок обновить', id: 'sources', page: true),
+      const SearchEntry('Проверка после обновления', 'nodes', 'проверять узлы после обновления подписок круг проверки автоматически не запускать', id: 'sources', page: true),
       const SearchEntry('Cloudflare WARP', 'nodes', 'warp варп аккаунт wireguard подбор endpoint', id: 'warp', page: true),
       const SearchEntry('Проверять узлы через WARP', 'nodes', 'warp проверка узлов цепочка', id: 'viawarp'),
       const SearchEntry('Аккаунт WARP', 'nodes', 'warp зарегистрировать создать аккаунт регистрация', id: 'warpacct'),
@@ -161,45 +167,21 @@ class _SettingsPageState extends State<SettingsPage> {
       if (_hasSystem && !android) const SearchEntry('Крестик сворачивает в трей', 'system', 'закрытие окна выход трей фон', id: 'closetray'),
       const SearchEntry('Сохранить копию', 'data', 'резервная копия бэкап экспорт настроек правил серверов сохранить в файл', id: 'backupsave', page: true),
       const SearchEntry('Восстановить из копии', 'data', 'резервная копия бэкап импорт восстановить из файла', id: 'backuprestore', page: true),
+      const SearchEntry('Отправить копию в WebDAV', 'data', 'резервная копия бэкап webdav облако nextcloud отправить на сервер', id: 'webdav', page: true),
+      const SearchEntry('Восстановить из WebDAV', 'data', 'резервная копия бэкап webdav облако nextcloud восстановить с сервера', id: 'webdavrestore', page: true),
+      const SearchEntry('Настроить WebDAV', 'data', 'webdav адрес логин пароль облако nextcloud сервер копии', id: 'webdavcfg', page: true),
       const SearchEntry('Диагностический отчёт', 'data', 'отчёт диагностика тесты dns связи warp логи неполадки проблема не работает', id: 'report', page: true),
       const SearchEntry('Что видят сайты', 'data', 'мой ip адрес страна утечка dns webrtc анонимность проверка', id: 'sites', page: true),
       if (android) const SearchEntry('Поделиться журналом', 'data', 'лог журнал файл для разбора неполадок', id: 'sharelogs', page: true),
+      const SearchEntry('Что нового после обновления', 'about', 'заметки релиза окно после обновления', id: 'whatsnew'),
       const SearchEntry('Версия и обновление приложения', 'about', 'обновить скачать новая версия проверка обновлений ota установить', id: 'update', page: true),
       const SearchEntry('Проверять обновления раз в сутки', 'about', 'автообновление уведомление о новой версии', id: 'autocheck'),
     ];
   }
 
-  /// Свой акцентный цвет: HEX вида #3F7DE0.
+  /// Свой акцентный цвет: круг, яркость, сетка и HEX (формат хранения прежний: ARGB в custom_accent).
   Future<void> _customAccentDialog(BuildContext context, Prefs p) async {
-    final c = TextEditingController(text: p.accent < 0 ? '#${(p.accentColor.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}' : '');
-    final color = await showDialog<Color>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) {
-          final parsed = parseHexColor(c.text);
-          return AlertDialog(
-            title: const Text('Свой цвет'),
-            content: Column(mainAxisSize: MainAxisSize.min, children: [
-              TextField(
-                controller: c,
-                autofocus: true,
-                maxLength: 7,
-                decoration: InputDecoration(labelText: 'HEX, например #3F7DE0', errorText: c.text.isNotEmpty && parsed == null ? 'Нужно шесть цифр или букв a–f' : null, counterText: ''),
-                onChanged: (_) => setS(() {}),
-                onSubmitted: (_) => parsed == null ? null : Navigator.pop(ctx, parsed),
-              ),
-              const SizedBox(height: 12),
-              Container(width: 48, height: 48, decoration: BoxDecoration(shape: BoxShape.circle, color: parsed ?? Colors.transparent, border: Border.all(color: Theme.of(ctx).colorScheme.outline))),
-            ]),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
-              FilledButton(onPressed: parsed == null ? null : () => Navigator.pop(ctx, parsed), child: const Text('Применить')),
-            ],
-          );
-        },
-      ),
-    );
-    c.dispose();
+    final color = await showColorPickerDialog(context, initial: p.accentColor);
     if (color != null) p.update(accent: -1, customAccent: color.toARGB32());
   }
 
@@ -220,6 +202,12 @@ class _SettingsPageState extends State<SettingsPage> {
         push(AppsPage(model: m));
       case 'usersets':
         push(UserSetsPage(model: m));
+      case 'quicopener':
+        push(QuicOpenerPage(model: m));
+      case 'dnsservers':
+        openDnsServersPage(context, m.settings['dns.servers'] ?? '').then((v) async {
+          if (v != null) await m.setSetting('dns.servers', v);
+        });
       case 'own':
         push(OwnPage(model: m));
       case 'chain':
@@ -232,6 +220,12 @@ class _SettingsPageState extends State<SettingsPage> {
         backupDialog(context, m, restore: false);
       case 'backuprestore':
         backupDialog(context, m, restore: true);
+      case 'webdav':
+        webdavSendDialog(context, m);
+      case 'webdavrestore':
+        webdavRestoreDialog(context, m);
+      case 'webdavcfg':
+        webdavSettingsDialog(context, m);
       case 'report':
         push(ReportPage(model: m));
       case 'sites':
@@ -429,6 +423,13 @@ class _SettingsPageState extends State<SettingsPage> {
             selected: {m.degradeAction},
             onSelectionChanged: (s) => m.setSetting('degrade.action', s.first),
           ),
+          hl('avoidru', SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Не переключаться автоматически на узлы в России'),
+            subtitle: const Text('Выход в России не открывает заблокированное, поэтому автоматика такие узлы не выбирает; выбрать вручную можно всегда'),
+            value: m.avoidRu,
+            onChanged: (v) => m.setSetting('connect.avoid_ru', v ? '1' : '0'),
+          )),
           const SizedBox(height: 16),
           hl('killswitch', title('Защита от утечек')),
           // на Android киллсвитч — системный («Постоянный VPN» и блокировка без VPN): один пункт ведёт в настройки системы
@@ -454,8 +455,12 @@ class _SettingsPageState extends State<SettingsPage> {
           nav(Icons.alt_route, 'Правила маршрутизации', 'Что идёт через VPN, что напрямую, что блокировать; профили', () => push(RulesPage(model: m))),
           if (Platform.isAndroid) nav(Icons.apps, 'VPN для приложений', _appsSummary(m.settings), () => push(AppsPage(model: m))),
           nav(Icons.list_alt, 'Свои списки', m.userSets.isEmpty ? 'Rule-set по адресу: появляются в условиях правил' : 'Добавлено: ${m.userSets.length}', () => push(UserSetsPage(model: m))),
+          nav(Icons.shield_outlined, 'QUIC Opener', 'Обход блокировки QUIC по первому пакету: ${quicModeLabel(m.quicOpener)}', () => push(QuicOpenerPage(model: m))),
+          hl('dnsservers', nav(Icons.dns_outlined, 'DNS-серверы через туннель', dnsServersSummary(m.settings['dns.servers'] ?? ''), () async {
+            final v = await openDnsServersPage(context, m.settings['dns.servers'] ?? '');
+            if (v != null) await m.setSetting('dns.servers', v);
+          })),
           const SizedBox(height: 8),
-          // на Android не проверялось (нет способа проверить DNS из adb): переключатель только на компьютере
           if (!Platform.isAndroid)
             hl('fakeip', SwitchListTile(
               contentPadding: EdgeInsets.zero,
@@ -491,7 +496,7 @@ class _SettingsPageState extends State<SettingsPage> {
           nav(Icons.storage_outlined, 'Мои серверы', 'Свой сервер по ссылке; всегда наверху списка', () => push(OwnPage(model: m))),
           nav(Icons.rss_feed, 'Источники подписок', m.sources.isEmpty ? 'Загрузка…' : '${m.sources.where((s) => s.enabled).length} из ${m.sources.length} включено', () => push(SourcesPage(model: m))),
           const SizedBox(height: 8),
-          nav(Icons.cloud_outlined, 'Cloudflare WARP', 'Подбор под сеть, ручные параметры, аккаунт', () => push(WarpPage(model: m))),
+          nav(Icons.cloud_outlined, 'Cloudflare WARP', 'Состояние, подбор под сеть, ручные параметры, аккаунт', () => push(WarpPage(model: m))),
           hl('viawarp', title('Проверка узлов через WARP')),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
@@ -562,7 +567,22 @@ class _SettingsPageState extends State<SettingsPage> {
                     width: 34,
                     height: 34,
                     decoration: BoxDecoration(shape: BoxShape.circle, color: Color(accentPalette[i].$2), border: Border.all(color: p.accent == i ? cs.onSurface : Colors.transparent, width: 3)),
-                    child: p.accent == i ? const Icon(Icons.check, size: 18, color: Colors.white) : null,
+                    child: p.accent == i ? Icon(Icons.check, size: 18, color: onColor(Color(accentPalette[i].$2))) : null,
+                  ),
+                ),
+              ),
+            if (p.systemSeed != null)
+              Tooltip(
+                message: 'Цвета системы',
+                child: InkWell(
+                  key: const ValueKey('accent-system'),
+                  customBorder: const CircleBorder(),
+                  onTap: () => p.update(accent: Prefs.systemAccentChoice),
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(shape: BoxShape.circle, color: Color(p.systemSeed!), border: Border.all(color: p.accent == Prefs.systemAccentChoice ? cs.onSurface : Colors.transparent, width: 3)),
+                    child: Icon(p.accent == Prefs.systemAccentChoice ? Icons.check : Icons.auto_awesome, size: 18, color: onColor(Color(p.systemSeed!))),
                   ),
                 ),
               ),
@@ -574,8 +594,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: Container(
                   width: 34,
                   height: 34,
-                  decoration: BoxDecoration(shape: BoxShape.circle, color: p.accent < 0 ? p.accentColor : null, border: Border.all(color: p.accent < 0 ? cs.onSurface : cs.outline, width: p.accent < 0 ? 3 : 1)),
-                  child: Icon(p.accent < 0 ? Icons.check : Icons.palette_outlined, size: 18, color: p.accent < 0 ? Colors.white : cs.onSurfaceVariant),
+                  decoration: BoxDecoration(shape: BoxShape.circle, color: p.accent == -1 ? p.accentColor : null, border: Border.all(color: p.accent == -1 ? cs.onSurface : cs.outline, width: p.accent == -1 ? 3 : 1)),
+                  child: Icon(p.accent == -1 ? Icons.check : Icons.palette_outlined, size: 18, color: p.accent == -1 ? onColor(p.accentColor) : cs.onSurfaceVariant),
                 ),
               ),
             ),
@@ -640,8 +660,11 @@ class _SettingsPageState extends State<SettingsPage> {
       case _Sec.data:
         return [
           hl('backup', title('Резервная копия')),
-          hl('backupsave', ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.save_alt), title: const Text('Сохранить копию'), subtitle: const Text('Правила, настройки, названия и свои серверы в одном файле'), onTap: () => backupDialog(context, m, restore: false))),
+          hl('backupsave', ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.save_alt), title: const Text('Сохранить копию'), subtitle: const Text('Правила, настройки, названия, свои серверы и аккаунт WARP с ключами в одном файле: храните как секрет'), onTap: () => backupDialog(context, m, restore: false))),
           hl('backuprestore', ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.restore), title: const Text('Восстановить из копии'), onTap: () => backupDialog(context, m, restore: true))),
+          hl('webdav', ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.cloud_upload_outlined), title: const Text('Отправить копию в WebDAV'), subtitle: const Text('Адрес, логин и пароль задаются отдельно; по умолчанию https'), onTap: () => webdavSendDialog(context, m))),
+          hl('webdavrestore', ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.cloud_download_outlined), title: const Text('Восстановить из WebDAV'), onTap: () => webdavRestoreDialog(context, m))),
+          hl('webdavcfg', ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.settings_ethernet), title: const Text('Настроить WebDAV'), onTap: () => webdavSettingsDialog(context, m))),
           const Divider(height: 32),
           hl('diag', title('Диагностика')),
           nav(Icons.fact_check_outlined, 'Диагностический отчёт', 'Тесты DNS, связи, WARP и узлов одной кнопкой; файл для разбора неполадок', () => push(ReportPage(model: m))),
@@ -662,6 +685,13 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('Только уведомление; скачивание и установка — по кнопке'),
             value: m.settings['update.check'] != '0',
             onChanged: (v) => m.setSetting('update.check', v ? '1' : '0'),
+          )),
+          if (widget.prefs case final p?) hl('whatsnew', SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Показывать «Что нового» после обновления'),
+            subtitle: const Text('Один раз при первом запуске новой версии'),
+            value: p.showWhatsNew,
+            onChanged: (v) => p.update(showWhatsNew: v),
           )),
         ];
     }
@@ -830,6 +860,161 @@ class _ProxyShareCardState extends State<_ProxyShareCard> {
           ),
         );
       },
+    );
+  }
+}
+
+
+/// Короткая подпись текущего режима QUIC Opener для строки в списке маршрутизации.
+String quicModeLabel(String mode) => switch (mode) {
+      'auto' => 'авто',
+      'on' => 'включён',
+      'auto_v2' => 'авто v2',
+      'on_v2' => 'включён v2',
+      _ => 'выключен',
+    };
+
+/// Подстраница «QUIC Opener» внутри «Маршрутизации»: выбор режима и замер на своей сети.
+class QuicOpenerPage extends StatelessWidget {
+  final AppModel model;
+  const QuicOpenerPage({super.key, required this.model});
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: model,
+        builder: (context, _) => Scaffold(
+          appBar: AppBar(title: const Text('QUIC Opener')),
+          body: ListView(padding: const EdgeInsets.all(16), children: [_QuicOpenerTile(model: model)]),
+        ),
+      );
+}
+
+/// «QUIC Opener»: выбор off | auto | on. Нужен не всем: только узлам Hysteria2 и TUIC в сетях, где QUIC режут по первому пакету.
+class _QuicOpenerTile extends StatelessWidget {
+  final AppModel model;
+  const _QuicOpenerTile({required this.model});
+
+  @override
+  Widget build(BuildContext context) {
+    final mode = model.quicOpener;
+    final hint = switch (mode) {
+      'auto' => 'Приманка включается сама: после сбоя рукопожатия оно повторяется с приманкой, и если вышло, путь запоминается до перезапуска VPN.',
+      'on' => 'Приманка перед каждым рукопожатием QUIC; если с ней сбой, один раз пробуется без неё.',
+      'auto_v2' || 'on_v2' => 'Приманка другого вида: пакет 1200 байт, похожий на QUIC версии 2. Подходит, если сеть режет только QUIC v1 (по версии в заголовке). Включайте после того, как обычная приманка не помогла.',
+      _ => 'Выключено: узлы работают как обычно.',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Обход блокировки QUIC по первому пакету', style: TextStyle(fontSize: 16)),
+        const SizedBox(height: 4),
+        Text(
+          'Перед QUIC-рукопожатием узлов Hysteria2 и TUIC уходит один пакет-приманка, чтобы сеть, режущая QUIC по первому пакету, его пропустила. '
+          'Нужен не всем: при обычной сети не включайте, лишний пакет ничего не даёт. Остальные узлы и WARP не затрагиваются. '
+          'Нужен перезапуск VPN (делается сам).',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        SegmentedButton<String>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: 'off', label: _SegLabel('Выкл')),
+            ButtonSegment(value: 'auto', label: _SegLabel('Авто')),
+            ButtonSegment(value: 'on', label: _SegLabel('Вкл')),
+            ButtonSegment(value: 'auto_v2', label: _SegLabel('Авто v2')),
+            ButtonSegment(value: 'on_v2', label: _SegLabel('Вкл v2')),
+          ],
+          selected: {mode},
+          onSelectionChanged: (s) => model.setSetting('quic.opener', s.first),
+        ),
+        const SizedBox(height: 4),
+        Text(hint, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 12),
+        _QuicTestPanel(model: model),
+      ],
+    );
+  }
+}
+
+/// Замер «на моей сети»: кнопка, таблица вариантов приманки (результат, время, попытки) и «Применить лучший». Замер идёт во временном движке,
+/// работающий VPN не затрагивается; занимает до нескольких минут.
+class _QuicTestPanel extends StatelessWidget {
+  final AppModel model;
+  const _QuicTestPanel({required this.model});
+
+  static const _resultText = {'works': 'работает', 'partial': 'нестабильно', 'fails': 'не работает', 'skipped': 'не проверен'};
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final rep = model.quicReport;
+    final small = theme.textTheme.bodySmall;
+    final best = rep?.best ?? '';
+    final applied = best.isNotEmpty && model.quicVariant == best;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            OutlinedButton.icon(
+              key: const Key('quic-test-run'),
+              onPressed: model.quicTesting ? null : model.runQuicTest,
+              icon: model.quicTesting
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.network_check),
+              label: Text(model.quicTesting ? 'Идёт замер…' : 'Проверить на моей сети'),
+            ),
+            if (best.isNotEmpty && !applied)
+              FilledButton(
+                key: const Key('quic-test-apply'),
+                onPressed: model.quicApplying || model.quicTesting ? null : model.applyQuicBest,
+                child: Text(best == 'off' ? 'Выключить Opener' : 'Применить лучший: $best'),
+              ),
+            if (best.isNotEmpty && applied) Text('Применён: $best', key: const Key('quic-test-applied'), style: small),
+          ],
+        ),
+        if (model.quicTesting) ...[
+          const SizedBox(height: 4),
+          Text('Узел hysteria2/tuic пробуется с каждым вариантом приманки (до нескольких минут). VPN не затрагивается.', style: small),
+        ],
+        if (model.quicError.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(model.quicError, key: const Key('quic-test-error'), style: small?.copyWith(color: theme.colorScheme.error)),
+        ],
+        if (rep != null) ...[
+          const SizedBox(height: 8),
+          Text('Узлов в замере: ${rep.nodeCount}', style: small),
+          const SizedBox(height: 4),
+          Row(children: [
+            Expanded(flex: 4, child: Text('Вариант', style: small?.copyWith(fontWeight: FontWeight.w600))),
+            Expanded(flex: 4, child: Text('Результат', style: small?.copyWith(fontWeight: FontWeight.w600))),
+            Expanded(flex: 2, child: Text('Время', style: small?.copyWith(fontWeight: FontWeight.w600))),
+            Expanded(flex: 2, child: Text('Попытки', style: small?.copyWith(fontWeight: FontWeight.w600))),
+          ]),
+          for (final r in rep.rows)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(key: Key('quic-row-${r.variant}'), children: [
+                Expanded(flex: 4, child: Text(r.variant, style: small?.copyWith(fontWeight: r.variant == best ? FontWeight.w700 : null))),
+                Expanded(
+                  flex: 4,
+                  child: Text(
+                    _resultText[r.result] ?? r.result,
+                    style: small?.copyWith(color: switch (r.result) { 'works' => Colors.green, 'partial' => Colors.orange, 'fails' => theme.colorScheme.error, _ => null }),
+                  ),
+                ),
+                Expanded(flex: 2, child: Text(r.medianMs > 0 ? '${r.medianMs} мс' : '—', style: small)),
+                Expanded(flex: 2, child: Text(r.tries > 0 ? '${r.ok} из ${r.tries}' : '—', style: small)),
+              ]),
+            ),
+          const SizedBox(height: 6),
+          Text(rep.verdict, key: const Key('quic-test-verdict'), style: small),
+          for (final n in rep.notes) Padding(padding: const EdgeInsets.only(top: 2), child: Text('• $n', style: small)),
+        ],
+      ],
     );
   }
 }

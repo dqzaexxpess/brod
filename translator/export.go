@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -38,9 +39,12 @@ func nget(m map[string]any, k string) int {
 	return 0
 }
 
-// ToLink собирает ссылку для «поделиться» из готового outbound (обратное к Parse): vless, vmess, trojan, shadowsocks, hysteria2.
+// ToLink собирает ссылку для «поделиться» из готового outbound (обратное к Parse): vless, vmess, trojan, shadowsocks, hysteria2, wireguard.
 // label — название узла (фрагмент после #).
 func ToLink(opts map[string]any, label string) (string, error) {
+	if sget(opts, "type") == "wireguard" { // WireGuard в sing-box это endpoint: адрес лежит в peers[], а не в server/server_port
+		return wireguardLink(opts, label)
+	}
 	host, port := sget(opts, "server"), nget(opts, "server_port")
 	if host == "" || port == 0 {
 		return "", &ErrNoExport{"нет адреса сервера"}
@@ -242,4 +246,105 @@ func exportTransport(q url.Values, tr map[string]any) error {
 		return &ErrNoExport{"транспорт «" + t + "» ссылкой не передаётся"}
 	}
 	return nil
+}
+
+// wireguardLink собирает wireguard://PRIVATE@host:port?publickey=…&address=…&mtu=… (формат v2rayN/Nekobox, обратный parseWireGuard)
+// из endpoint'а WireGuard или AmneziaWG: адрес сервера берётся из первого пира. Параметры AmneziaWG (Jc, Jmin, Jmax, S1–S4, H1–H4, I1–I5)
+// и keepalive идут в ссылку. AllowedIPs не передаются: разбор всегда ставит 0.0.0.0/0 и ::/0, как и в wg-quick импорте.
+func wireguardLink(opts map[string]any, label string) (string, error) {
+	var peer map[string]any
+	switch ps := opts["peers"].(type) {
+	case []any:
+		if len(ps) > 0 {
+			peer, _ = ps[0].(map[string]any)
+		}
+	case []map[string]any:
+		if len(ps) > 0 {
+			peer = ps[0]
+		}
+	}
+	host, port := sget(peer, "address"), nget(peer, "port")
+	if host == "" || port == 0 {
+		return "", &ErrNoExport{"нет адреса сервера"}
+	}
+	priv, pub := sget(opts, "private_key"), sget(peer, "public_key")
+	if priv == "" || pub == "" {
+		return "", &ErrNoExport{"нет ключей WireGuard"}
+	}
+	var addrs []string
+	switch a := opts["address"].(type) {
+	case []string:
+		addrs = a
+	case []any:
+		for _, x := range a {
+			if s, ok := x.(string); ok && s != "" {
+				addrs = append(addrs, s)
+			}
+		}
+	case string:
+		if a != "" {
+			addrs = []string{a}
+		}
+	}
+	if len(addrs) == 0 {
+		return "", &ErrNoExport{"нет адреса интерфейса WireGuard"}
+	}
+	q := map[string]string{"publickey": pub, "address": strings.Join(addrs, ",")}
+	if n := nget(opts, "mtu"); n > 0 {
+		q["mtu"] = strconv.Itoa(n)
+	}
+	if v := sget(peer, "pre_shared_key"); v != "" {
+		q["presharedkey"] = v
+	}
+	if n := nget(peer, "persistent_keepalive_interval"); n > 0 {
+		q["keepalive"] = strconv.Itoa(n)
+	}
+	var rs []string
+	switch r := peer["reserved"].(type) {
+	case []uint8:
+		for _, b := range r {
+			rs = append(rs, strconv.Itoa(int(b)))
+		}
+	case []any:
+		for _, x := range r {
+			if f, ok := x.(float64); ok {
+				rs = append(rs, strconv.Itoa(int(f)))
+			}
+		}
+	}
+	if len(rs) == 3 {
+		q["reserved"] = strings.Join(rs, ",")
+	}
+	for _, k := range awgKeys {
+		switch v := opts[k].(type) {
+		case string:
+			if v != "" {
+				q[k] = v
+			}
+		case uint64:
+			q[k] = strconv.FormatUint(v, 10)
+		case float64:
+			q[k] = strconv.FormatInt(int64(v), 10)
+		case int:
+			q[k] = strconv.Itoa(v)
+		}
+	}
+	hostPart := host
+	if strings.Contains(host, ":") {
+		hostPart = "[" + host + "]"
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	qs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		qs = append(qs, k+"="+url.QueryEscape(q[k])) // у I1–I5 есть пробелы и угловые скобки, у ключей «+» и «/»
+	}
+	link := "wireguard://" + url.QueryEscape(priv) + "@" + hostPart + ":" + strconv.Itoa(port) + "?" + strings.Join(qs, "&")
+	if label != "" {
+		link += "#" + url.PathEscape(label)
+	}
+	return link, nil
 }

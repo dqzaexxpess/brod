@@ -15,7 +15,13 @@ type Meta struct {
 	Download    int64
 	Total       int64 // квота, байт (0 — не указана)
 	Expire      int64 // unix-секунды окончания (0 — не указан)
+	// Routing — профиль маршрутизации, который панель прислала в заголовке (routing, x-routing, happ-routing, profile-routing): сырой текст,
+	// только из заголовков (не из тела) и не длиннее MaxRouting. Разбирает и проверяет ядро; здесь он не разбирается и ничего не включает.
+	Routing string
 }
+
+// MaxRouting — предел длины заголовка с профилем маршрутизации, байт.
+const MaxRouting = 256 << 10
 
 // IsZero сообщает, что сведений нет.
 func (m Meta) IsZero() bool { return m == Meta{} }
@@ -42,6 +48,12 @@ func ParseMeta(hdr http.Header, body []byte) Meta {
 	for _, k := range []string{"profile-title", "profile-update-interval", "subscription-userinfo"} {
 		if v := hdr.Get(k); v != "" {
 			apply(k, v)
+		}
+	}
+	for _, k := range []string{"routing", "x-routing", "happ-routing", "profile-routing"} {
+		if v := strings.TrimSpace(hdr.Get(k)); v != "" && len(v) <= MaxRouting {
+			m.Routing = v
+			break
 		}
 	}
 	lines := strings.Split(string(body[:min(len(body), 4096)]), "\n")

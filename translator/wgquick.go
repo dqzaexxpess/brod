@@ -4,18 +4,20 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 // WGQuickLinks превращает конфиги формата wg-quick (WireGuard и AmneziaWG: секции [Interface] и [Peer]) в ссылки wireguard://, которые
 // понимает parseWireGuard. Берутся только поля, нужные для подключения: ключи, адреса, MTU, параметры AmneziaWG (Jc, Jmin, Jmax, S1–S4,
-// H1–H4, I1–I5) и первый [Peer] (PublicKey, PresharedKey, Endpoint). Всё остальное (PostUp, DNS, AllowedIPs, PersistentKeepalive) игнорируется:
+// H1–H4, I1–I5) и первый [Peer] (PublicKey, PresharedKey, Endpoint, PersistentKeepalive: число от 1 до 65535). Всё остальное (PostUp, DNS, AllowedIPs) игнорируется:
 // конфиг из чужих рук ничего не исполняет. В одном тексте может быть несколько конфигов (новый [Interface] начинает следующий).
 func WGQuickLinks(text string) []string {
 	type conf struct{ iface, peer map[string]string }
 	var confs []*conf
 	var cur *conf
 	section := ""
+	text = strings.TrimPrefix(text, "\ufeff") // метка порядка байт из «Блокнота» не должна прятать первый [Interface]
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -59,6 +61,9 @@ func WGQuickLinks(text string) []string {
 		}
 		if v := c.peer["presharedkey"]; v != "" {
 			q["presharedkey"] = v
+		}
+		if n, e := strconv.Atoi(c.peer["persistentkeepalive"]); e == nil && n > 0 && n <= 65535 {
+			q["keepalive"] = strconv.Itoa(n) // без него NAT у провайдера забывает сопоставление, и WARP молчит после простоя
 		}
 		for _, k := range awgKeys {
 			if v := c.iface[k]; v != "" {

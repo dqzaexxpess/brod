@@ -62,6 +62,13 @@ var defaultUpdateURLs = []string{
 	"https://gitlab.com/misavladimirov120/brod-releases/-/raw/main/" + ota.ReleasesFile,
 }
 
+// Адреса манифеста ТВ-сборки: отдельный документ releases-tv.json рядом с releases.json (причина — в ota.ReleasesTVFile).
+var defaultUpdateTVURLs = []string{
+	"https://raw.githubusercontent.com/dqzaexxpess/brod-releases/main/" + ota.ReleasesTVFile,
+	"https://cdn.jsdelivr.net/gh/dqzaexxpess/brod-releases@main/" + ota.ReleasesTVFile,
+	"https://gitlab.com/misavladimirov120/brod-releases/-/raw/main/" + ota.ReleasesTVFile,
+}
+
 // Состояния скачивания.
 const (
 	DLNone        = "none"
@@ -147,13 +154,7 @@ func (c *Core) UpdateInfo() UpdateInfo {
 
 // CheckUpdate забирает манифест и обновляет состояние. Сначала прямой путь, при сбое — через вход приложений (активный узел).
 func (c *Core) CheckUpdate(ctx context.Context, initiator string) (UpdateInfo, error) {
-	urls := c.cfg.UpdateURLs
-	if len(urls) == 0 {
-		urls = defaultUpdateURLs
-	}
-	if o := c.updateOverride(); o != "" {
-		urls = []string{o}
-	}
+	urls := c.updateURLs()
 	key := []ed25519.PublicKey{c.cfg.ReleasesKey}
 	if len(c.cfg.ReleasesKey) == 0 {
 		key = ota.ReleasesKeys()
@@ -174,16 +175,39 @@ func (c *Core) CheckUpdate(ctx context.Context, initiator string) (UpdateInfo, e
 	return c.applyUpdateManifest(doc, sig, key, initiator)
 }
 
+// updateURLs — адреса манифеста: настройка update.url, иначе из конфигурации, иначе общие (у ТВ-сборки — адреса releases-tv.json).
+func (c *Core) updateURLs() []string {
+	if o := c.updateOverride(); o != "" {
+		return []string{o}
+	}
+	if len(c.cfg.UpdateURLs) > 0 {
+		return c.cfg.UpdateURLs
+	}
+	if c.tvBuild() {
+		return defaultUpdateTVURLs
+	}
+	return defaultUpdateURLs
+}
+
 // releasesVersionKey — ключ счётчика виденной публикации: у адреса-переопределения update.url он свой, чтобы номер тестового манифеста
 // не считался «откатом» для первого настоящего релиза.
 func (c *Core) releasesVersionKey() string {
-	if c.updateOverride() != "" {
+	switch {
+	case c.updateOverride() != "":
 		return settingReleasesVersion + ".override"
+	case c.tvBuild():
+		// у ТВ-манифеста своя нумерация публикаций; база общая (тот же applicationId), и без отдельного счётчика меньший номер ТВ-документа
+		// считался бы откатом после телефонного
+		return settingReleasesVersion + ".tv"
 	}
 	return settingReleasesVersion
 }
 
-// releasesCheck — проверка манифеста для fetchOTA: подпись, строгий разбор и публикация не старее виденной; негодное зеркало пропускается.
+// tvBuild — это ТВ-сборка (ключ платформы android-tv-*): берёт файл только под этим ключом и из манифеста releases-tv.json, без запасного
+// перехода на телефонный файл.
+func (c *Core) tvBuild() bool { return ota.IsTVPlatform(c.updatePlatform()) }
+
+// releasesCheck — проверка манифеста для fetchOTA : подпись, строгий разбор и публикация не старее виденной; негодное зеркало пропускается.
 func (c *Core) releasesCheck(key []ed25519.PublicKey) otaCheck {
 	return func(doc, sig []byte) error {
 		if err := ota.VerifyAny(key, doc, sig); err != nil {

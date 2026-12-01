@@ -53,6 +53,11 @@ type TUNConfig struct {
 	// 198.18.0.0/15, настоящий запрос DoH для них не нужен (fakeip.go). FakeIPCache — файл, где адреса хранятся между пересозданиями ядра.
 	FakeIP      bool
 	FakeIPCache string
+	// DNSServers — серверы «remote» из настройки dns.servers (dnsservers.go); пусто — DoH DNSUpstream.
+	DNSServers []dnsServerSpec
+	// FindProcess — определять имя процесса соединения (нужно статистике по программам, настройка stats.apps); правила по процессу и
+	// Windows включают определение и без неё.
+	FindProcess bool
 }
 
 // Режимы.
@@ -185,7 +190,8 @@ func systemUpstreamDNS() string {
 func engineMarksSockets(goos string) bool { return goos == "linux" }
 
 // applyTUN добавляет в базовый конфиг TUN-вход, перехват DNS, списки и правила маршрута.
-func applyTUN(cfg map[string]any, t TUNConfig) {
+// Возвращает, какие места таблицы маршрута заняты правилами пользователя (для «проверки правила» и показа сработавшего правила).
+func applyTUN(cfg map[string]any, t TUNConfig) tunRuleMap {
 	t = t.withDefaults()
 	cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
 		"type": "tun", "tag": InboundTUN, "interface_name": t.Interface, "address": []string{t.Address}, "mtu": t.MTU,
@@ -236,10 +242,11 @@ func applyTUN(cfg map[string]any, t TUNConfig) {
 	// ---- DNS ----
 	// «local» — вышестоящий DNS системы по физическому интерфейсу (мимо туннеля): имена серверов узлов/WARP и всё, что не нужно прятать.
 	// «remote» — DoH через активный выход. Адреса серверов нельзя резолвить через сам туннель: его без них ещё нет.
+	// Список dns.servers (dnsservers.go): один сервер заменяет DoH по умолчанию, несколько — группа с параллельным опросом.
 	servers := []any{
 		map[string]any{"type": "udp", "tag": "local", "server": t.LocalDNS}, // сокеты привязаны к физическому интерфейсу (auto_detect_interface), в TUN не попадают
-		map[string]any{"type": "https", "tag": "remote", "server": t.DNSUpstream, "detour": OutActive, "domain_resolver": "local"},
 	}
+	servers = append(servers, remoteDNSServers(t.DNSServers, t.DNSUpstream)...)
 	var dnsRules []any
 	if t.NodeServers != "" {
 		dnsRules = append(dnsRules, map[string]any{"rule_set": []string{nodeServersTag}, "server": "local"})
@@ -307,6 +314,7 @@ func applyTUN(cfg map[string]any, t TUNConfig) {
 	}
 	// правила пользователя: первое совпавшее побеждает; выше встроенных «всегда напрямую» (банки), чтобы пользователь мог переопределить
 	needProcess := false
+	rmap := tunRuleMap{From: len(rules)}
 	for _, r := range t.UserRules {
 		if !r.Enabled {
 			continue
@@ -326,10 +334,11 @@ func applyTUN(cfg map[string]any, t TUNConfig) {
 			cfg["outbounds"] = append(cfg["outbounds"].([]any), map[string]any{"type": "switch", "tag": RuleTag(r.ID), "interrupt_existing": true})
 		}
 		rules = append(rules, o)
+		rmap.IDs = append(rmap.IDs, r.ID)
 	}
 	// на Windows имя процесса определяется всегда: в журнале соединений по нему видно, чей трафик ушёл напрямую, и из журнала можно
 	// создать правило «через выход» для процесса
-	if needProcess || runtime.GOOS == "windows" {
+	if needProcess || t.FindProcess || runtime.GOOS == "windows" {
 		route["find_process"] = true
 	}
 	if len(direct) > 0 {
@@ -364,4 +373,19 @@ func applyTUN(cfg map[string]any, t TUNConfig) {
 		route["default_mark"] = killswitch.DefaultMark
 	}
 	route["default_domain_resolver"] = "local" // имена серверов узлов и WARP — локально, не через туннель
+	return rmap
+}
+
+// tunRuleMap: правила пользователя лежат в таблице маршрута движка подряд, начиная с индекса From; IDs[i] — правило с индексом From+i.
+type tunRuleMap struct {
+	From int
+	IDs  []string
+}
+
+// ruleID возвращает идентификатор правила пользователя по индексу таблицы маршрута движка.
+func (m tunRuleMap) ruleID(idx int) (string, bool) {
+	if idx < m.From || idx-m.From >= len(m.IDs) {
+		return "", false
+	}
+	return m.IDs[idx-m.From], true
 }

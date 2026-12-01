@@ -263,3 +263,30 @@ func TestReleaseManifest(t *testing.T) {
 	run(t, home, "release", "-version", "5", "-app", "1.2.3", "-asset", loop, "-loopback", "-o", bad).ok(t)
 	run(t, home, "release", "-version", "5", "-app", "1.2.3", "-asset", asset, "-notes", "@"+filepath.Join(dir, "нет"), "-o", bad).fails(t, "")
 }
+
+// ТВ-манифест: ключ android-tv-* только с -tv и только в файл releases-tv.json; в releases.json его класть нельзя (прежние клиенты
+// отвергли бы весь документ).
+func TestReleaseTVGate(t *testing.T) {
+	home := t.TempDir()
+	dir := t.TempDir()
+	tvApk := filepath.Join(dir, "tv.apk")
+	write(t, tvApk, "tv-bytes")
+	phone := filepath.Join(dir, "phone.apk")
+	write(t, phone, "phone-bytes")
+	tv := "android-tv-arm64=" + tvApk + "@https://example.org/brod-tv.apk"
+	std := filepath.Join(dir, ota.ReleasesFile)
+	run(t, home, "release", "-version", "1", "-app", "1.2.3", "-asset", tv, "-o", std).fails(t, "только с -tv")
+	out := filepath.Join(dir, ota.ReleasesTVFile)
+	run(t, home, "release", "-version", "1", "-app", "1.2.3", "-asset", "android-arm64="+phone+"@https://example.org/p.apk", "-tv", "-o", out).fails(t, "только платформы android-tv-")
+	run(t, home, "release", "-version", "1", "-app", "1.2.3", "-asset", tv, "-tv", "-o", std).fails(t, ota.ReleasesTVFile)
+	run(t, home, "release", "-version", "1", "-app", "1.2.3", "-asset", tv, "-o", out).fails(t, "нужен флаг -tv")
+	run(t, home, "release", "-version", "3", "-app", "1.2.3", "-asset", tv, "-tv", "-o", out).ok(t)
+	if r := run(t, home, "check", out).ok(t); !strings.Contains(r.out, "манифест корректен: публикация 3") {
+		t.Fatalf("check: %q", r.out)
+	}
+	// подпись ТВ-манифеста — ключом релизов (выбор по имени файла), проверка — ключами релизов
+	run(t, home, "keygen", "-releases").ok(t)
+	run(t, home, "sign", out).ok(t)
+	pub := strings.TrimSpace(run(t, home, "pub", "-releases").ok(t).out)
+	run(t, home, "verify", "-pub", pub, out).ok(t)
+}

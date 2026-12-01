@@ -6,6 +6,7 @@ import 'android_bridge.dart';
 import 'api.dart';
 import 'country.dart';
 import 'model.dart';
+import 'tv_mode.dart';
 import 'platform_text.dart';
 import 'tray.dart';
 import 'update_dialog.dart';
@@ -53,9 +54,12 @@ class HomePage extends StatelessWidget {
       return Column(mainAxisSize: MainAxisSize.min, children: [
         Icon(Icons.error_outline, size: 48, color: cs.error),
         const SizedBox(height: 12),
-        Text(model.fatal ?? 'Демон недоступен', textAlign: TextAlign.center),
+        Text(model.serviceStopped ? 'Служба Brod остановлена. Запустить её?' : (model.fatal ?? 'Демон недоступен'), key: const Key('daemon-down-text'), textAlign: TextAlign.center),
         const SizedBox(height: 16),
-        FilledButton(onPressed: model.start, child: const Text('Повторить')),
+        if (model.serviceStopped)
+          FilledButton(key: const Key('start-service'), onPressed: model.startStoppedService, child: const Text('Запустить службу'))
+        else
+          FilledButton(onPressed: model.start, child: const Text('Повторить')),
       ]);
     }
     final vpn = model.vpn;
@@ -63,7 +67,7 @@ class HomePage extends StatelessWidget {
     final mode = vpn?.mode ?? 'blocked';
     final active = model.status?.active;
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Text('Brod', style: Theme.of(context).textTheme.titleMedium?.copyWith(letterSpacing: 4, color: cs.onSurfaceVariant), textAlign: TextAlign.center),
+      Text(TvMode.beta ? 'Brod · BETA' : 'Brod', key: const Key('home-title'), style: Theme.of(context).textTheme.titleMedium?.copyWith(letterSpacing: 4, color: cs.onSurfaceVariant), textAlign: TextAlign.center),
       const SizedBox(height: 12),
       _PowerCard(model: model, on: on, mode: mode),
       const SizedBox(height: 20),
@@ -190,7 +194,7 @@ class _PowerCardState extends State<_PowerCard> with SingleTickerProviderStateMi
             color: color.withValues(alpha: 0.10 + 0.08 * _pulse.value),
             boxShadow: ts == TrayState.off ? null : [BoxShadow(color: color.withValues(alpha: 0.30 + 0.25 * _pulse.value), blurRadius: 30 + 14 * _pulse.value, spreadRadius: 2)],
           ),
-          child: AnimatedContainer(
+          child: TvFocusRing(child: AnimatedContainer(
             duration: const Duration(milliseconds: 400),
             width: 132,
             height: 132,
@@ -200,6 +204,7 @@ class _PowerCardState extends State<_PowerCard> with SingleTickerProviderStateMi
               color: Colors.transparent,
               shape: const CircleBorder(),
               child: InkWell(
+                autofocus: TvMode.enabled, // на ТВ сразу на кнопке включения: Enter на пульте включает VPN
                 customBorder: const CircleBorder(),
                 onTap: m.busy && m.busyKind != 'on' ? null : () => m.setOn(!widget.on),
                 child: Center(
@@ -211,7 +216,7 @@ class _PowerCardState extends State<_PowerCard> with SingleTickerProviderStateMi
                 ),
               ),
             ),
-          ),
+          )),
         ),
       ),
       const SizedBox(height: 14),
@@ -318,17 +323,17 @@ class _UdpNote extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Card.filled(
-      color: cs.secondaryContainer,
+    return softCard(
+      context,
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(Icons.wifi_off, color: cs.onSecondaryContainer),
+          Icon(Icons.wifi_off, color: cs.onSurfaceVariant),
           const SizedBox(width: 10),
           Expanded(
               child: Text(
                   'WARP не отвечает уже $minutes мин. Похоже, эта сеть не пропускает UDP: живых узлов будет очень мало. Попробуйте другую сеть, например мобильную, или проверьте защиту от UDP-флуда в роутере.',
-                  style: TextStyle(color: cs.onSecondaryContainer))),
+                  style: TextStyle(color: cs.onSurface))),
         ]),
       ),
     );
@@ -508,6 +513,6 @@ class _FooterRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final st = model.status;
     if (st == null) return const SizedBox.shrink();
-    return Text('Узлов в базе: ${st.nodes} · в источниках: ${st.present} · brodd ${st.version}', textAlign: TextAlign.center, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Theme.of(context).colorScheme.outline));
+    return Text('Узлов в базе: ${st.nodes} · в источниках: ${st.present} · brodd ${st.version}${TvMode.beta ? ' · ТВ BETA' : ''}', textAlign: TextAlign.center, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Theme.of(context).colorScheme.outline));
   }
 }

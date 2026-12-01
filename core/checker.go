@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"brod/engine"
@@ -90,10 +91,18 @@ func (c *Core) pickCandidates(netID string, opt CheckOptions, now time.Time) ([]
 		wl, _ = mobile.Embedded()
 	}
 	reattach := c.reattachAt.Load()
+	adaptive := c.adaptiveBoostOn(now) // массовые таймауты: вперёд узлы за CDN и с российскими адресами (check.adaptive=auto)
+	if adaptive && wl == nil {
+		wl, _ = mobile.Embedded()
+	}
+	v6 := hostIPv6()
 	top := newTopK(limit)
 	for i := range lites {
 		n := &lites[i]
 		if n.ID == active {
+			continue
+		}
+		if n.IP6 && !v6 && isWGClass(n.Class) { // IPv6-адрес сервера WireGuard при отсутствии IPv6 у хоста: проверка заведомо провалится
 			continue
 		}
 		flagged := n.Favorite || n.Pinned
@@ -122,6 +131,9 @@ func (c *Core) pickCandidates(netID string, opt CheckOptions, now time.Time) ([]
 		}
 		if mobileListed(wl, n.IP4) {
 			sc += mobileBoost
+		}
+		if adaptive && isCDNClass(n.Class) {
+			sc += cdnBoost
 		}
 		top.offer(n, sc)
 	}
@@ -234,6 +246,8 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 	}
 	sem := make(chan struct{}, c.checkParallel())
 	var wg sync.WaitGroup
+	adaptive := c.adaptiveOn()
+	var roundChecked, roundOK, roundTimeout atomic.Int64
 	for _, n := range cands {
 		if ctx.Err() != nil {
 			break
@@ -243,8 +257,11 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 		go func(n store.NodeRec) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results := c.checkOne(ctx, n)
+			results := c.checkOneTimeout(ctx, n, c.checkTimeoutNow(adaptive))
 			at := c.cfg.Now()
+			if adaptive {
+				c.noteRoundResult(results, &roundChecked, &roundOK, &roundTimeout)
+			}
 			repMu.Lock()
 			canceled := false
 			for _, r := range results {
@@ -297,13 +314,22 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 	wg.Wait()
 	flush(true)
 	rep.Took = c.cfg.Now().Sub(start)
+	massNote := ""
+	if adaptive {
+		massNote = c.evaluateRound(rep, c.cfg.Now())
+	}
 	c.bus.Publish(store.Event{Kind: EvProbe, Initiator: initiator,
-		Detail: fmt.Sprintf("проверено %d из %d, L2 ок %d, google-api ок %d, за %s%s", rep.Checked, rep.Picked, rep.OK, rep.GoogleOK, rep.Took.Round(time.Millisecond), failsText(rep.Fails))})
+		Detail: fmt.Sprintf("проверено %d из %d, L2 ок %d, google-api ок %d, за %s%s", rep.Checked, rep.Picked, rep.OK, rep.GoogleOK, rep.Took.Round(time.Millisecond), failsText(rep.Fails)) + massNote})
 	return rep, ctx.Err()
 }
 
 // checkOne создаёт пробный outbound узла (тот же код, что у боевого — паритет конфигов, P2), проверяет и освобождает.
 func (c *Core) checkOne(ctx context.Context, n store.NodeRec) []prober.Result {
+	return c.checkOneTimeout(ctx, n, c.cfg.CheckTimeout)
+}
+
+// checkOneTimeout — checkOne с заданным таймаутом пробы (при массовых таймаутах он сокращается, см. checkadapt.go).
+func (c *Core) checkOneTimeout(ctx context.Context, n store.NodeRec, timeout time.Duration) []prober.Result {
 	full, err := c.st.Node(n.ID)
 	if err != nil {
 		return []prober.Result{{Level: 2, Class: prober.ClassOther, Detail: "узел исчез из базы"}}
@@ -317,7 +343,7 @@ func (c *Core) checkOne(ctx context.Context, n store.NodeRec) []prober.Result {
 		return []prober.Result{{Level: 2, Class: prober.ClassOther, Detail: "не создаётся: " + err.Error()}}
 	}
 	defer p.Close()
-	cctx, cancel := context.WithTimeout(ctx, c.cfg.CheckTimeout)
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res := c.cfg.Check(cctx, full, p)
 	if ctx.Err() != nil { // остановка демона: то, что не успело, не считается провалом

@@ -45,5 +45,23 @@ printf '%s windows-amd64\n' "$VER" > "$STAGE/BROD-RELEASE"
 mkdir -p dist
 OUT=$PWD/dist/brod-$VER-windows-amd64.zip
 rm -f "$OUT"
-(cd "$STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | TZ=UTC zip -X -q -9 "$OUT" -@)
+if command -v zip >/dev/null 2>&1; then
+  (cd "$STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | TZ=UTC zip -X -q -9 "$OUT" -@)
+elif command -v python3 >/dev/null 2>&1; then
+  # Git Bash на Windows приходит без zip (приёмка Windows №12): тот же состав и порядок файлов через стандартный zipfile
+  python3 - "$STAGE" "$OUT" <<'PY'
+import os, sys, zipfile
+stage, out = sys.argv[1], sys.argv[2]
+files = sorted(os.path.relpath(os.path.join(d, f), stage).replace(os.sep, '/') for d, _, fs in os.walk(stage) for f in fs)
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for f in files:
+        i = zipfile.ZipInfo(f, (1980, 1, 1, 0, 0, 0))
+        i.external_attr = (0o755 if f.endswith(('.exe', '.ps1', '.dll')) else 0o644) << 16
+        i.compress_type = zipfile.ZIP_DEFLATED
+        with open(os.path.join(stage, f), 'rb') as fh:
+            z.writestr(i, fh.read(), zipfile.ZIP_DEFLATED, 9)
+PY
+else
+  echo "нужен zip или python3 для упаковки архива (в Git Bash на Windows zip нет)" >&2; exit 1
+fi
 echo "$OUT ($(stat -c %s "$OUT") байт, sha256 $(sha256sum "$OUT" | cut -d' ' -f1))"

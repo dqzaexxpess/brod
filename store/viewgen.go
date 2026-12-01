@@ -29,7 +29,7 @@ type writeDB struct {
 }
 
 // quietWrites — подстроки запросов, не влияющих на список узлов.
-var quietWrites = []string{"traffic_daily", "INTO events(", "tg_proxies"}
+var quietWrites = []string{"traffic_daily", "traffic_apps", "INTO events(", "tg_proxies"}
 
 func quiet(q string) bool {
 	for _, k := range quietWrites {

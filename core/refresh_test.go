@@ -28,6 +28,7 @@ type feed struct {
 	gate  chan struct{} // если не nil, загрузчик ждёт сигнала (проверка ErrBusy)
 	// «не изменилось» (304): как у настоящего загрузчика, при Known тело не отдаётся, иначе отдаётся закэшированное
 	tg     map[string][]string // ссылки Telegram-прокси, которые отдаёт источник
+	meta   map[string]aggregator.Meta
 	notmod map[string]bool
 	known  map[string]bool // что видел загрузчик в поле Known источника при последнем обновлении
 	calls  int
@@ -61,7 +62,7 @@ func (f *feed) fetch(ctx context.Context, srcs []aggregator.Source, _ time.Durat
 			}
 			continue
 		}
-		out <- aggregator.Result{Source: s, Links: f.links[s.Name], TGLinks: f.tg[s.Name], Err: f.errs[s.Name], FromCache: f.cache[s.Name]}
+		out <- aggregator.Result{Source: s, Links: f.links[s.Name], TGLinks: f.tg[s.Name], Err: f.errs[s.Name], FromCache: f.cache[s.Name], Meta: f.meta[s.Name]}
 	}
 	close(out)
 	return out

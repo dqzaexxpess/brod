@@ -1,10 +1,12 @@
 package dev.godbtw.brod
 
 import android.Manifest
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -91,6 +93,12 @@ class MainActivity : FlutterActivity() {
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            // устройство в режиме телевизора (Android TV, управление пультом)
+            "isTv" -> result.success(
+                getSystemService(UiModeManager::class.java).currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+                    packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            )
+
             // ссылка на узел, с которой открыли приложение (null — не было); забирается один раз
             "takeLink" -> { val l = pendingLink; pendingLink = null; result.success(l) }
 
@@ -104,8 +112,23 @@ class MainActivity : FlutterActivity() {
                     background(result, "prepareVpn") { BrodVpnService.prestart(applicationContext); true }
                 } else {
                     pendingVpn?.success(false)
-                    pendingVpn = result
-                    startActivityForResult(intent, REQ_VPN)
+                    pendingVpn = null
+                    try {
+                        startActivityForResult(intent, REQ_VPN)
+                        pendingVpn = result
+                    } catch (e: ActivityNotFoundException) {
+                        // часть прошивок ТВ и приставок без системного окна согласия VPN (com.android.vpndialogs)
+                        result.error("novpndialog", "нет системного окна разрешения VPN", null)
+                    }
+                }
+            }
+
+            // акцент системы (Material You, Android 12+) как ARGB; null на старых версиях
+            "systemAccent" -> {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    result.success(getColor(android.R.color.system_accent1_500))
+                } else {
+                    result.success(null)
                 }
             }
 

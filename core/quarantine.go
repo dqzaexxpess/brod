@@ -39,6 +39,9 @@ func (c *Core) probeCandidateNode(ctx context.Context, n store.NodeRec) prober.R
 	if c.cfg.DiscoverProbe != nil {
 		return c.cfg.DiscoverProbe(ctx, n)
 	}
+	if wgNeedsV6(n.Class, n.Server) && !hostIPv6() {
+		return prober.Result{Level: 2, Class: prober.ClassOther, Detail: "нет IPv6 для адреса сервера WireGuard"}
+	}
 	opts, err := c.probeOpts(n)
 	if err != nil {
 		return prober.Result{Level: 2, Class: prober.ClassOther}

@@ -5,6 +5,7 @@ import 'package:brod/src/prefs.dart';
 
 void main() {
   welcomeTest();
+  systemAccentTest();
   test('настройки приложения сохраняются и читаются', () {
     final dir = Directory.systemTemp.createTempSync('prefs');
     final f = File('${dir.path}/sub/app.json');
@@ -33,6 +34,38 @@ void main() {
     f.writeAsStringSync('мусор');
     expect(Prefs.load(f).closeToTray, true, reason: 'повреждённый файл — умолчания');
     dir.deleteSync(recursive: true);
+  });
+}
+
+void systemAccentTest() {
+  test('цвета системы: выбор хранится, значение берётся у системы, без него — палитра', () {
+    final dir = Directory.systemTemp.createTempSync('prefs');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final f = File('${dir.path}/app.json');
+    final p = Prefs.load(f);
+    p.systemSeed = 0xFF336699;
+    p.update(accent: Prefs.systemAccentChoice);
+    expect(p.accentColor.toARGB32(), 0xFF336699);
+    final q = Prefs.load(f);
+    expect(q.accent, Prefs.systemAccentChoice, reason: 'выбор переживает перезапуск');
+    expect(q.systemSeed, isNull, reason: 'сам цвет не хранится');
+    expect(q.accentColor.toARGB32(), accentPalette[0].$2, reason: 'система цвет не дала: запасной акцент из палитры');
+    var woke = 0;
+    q.addListener(() => woke++);
+    q.setSystemSeed(0xFF112233);
+    expect(woke, 1);
+    expect(q.accentColor.toARGB32(), 0xFF112233);
+    q.setSystemSeed(0xFF112233);
+    expect(woke, 1, reason: 'тот же цвет — без перерисовки');
+    // прежние акценты и свой цвет не затронуты
+    q.update(accent: 3);
+    expect(Prefs.load(f).accentColor.toARGB32(), 0xFFE0803F);
+    q.update(accent: -1, customAccent: 0xFF123456);
+    final r = Prefs.load(f);
+    expect(r.accent, -1);
+    expect(r.accentColor.toARGB32(), 0xFF123456);
+    q.setSystemSeed(null);
+    expect(q.accentColor.toARGB32(), 0xFF123456, reason: 'свой цвет не зависит от системного');
   });
 }
 

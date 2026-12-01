@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -38,5 +39,12 @@ void main() {
     expect(daemonDownText(e, windows: false), contains('права'));
     expect(daemonAccessDenied(StateError('x')), isFalse);
     expect(daemonAccessDenied(SocketException('x', osError: OSError('', 111))), isFalse);
+  });
+
+  test('журнал демона читается как UTF-8: русские строки не превращаются в нечитаемые символы, обрезанный символ не ломает чтение', () {
+    final line = 'brod: 2026/12/01 переключение VPN (включить=false)';
+    expect(decodeLogChunk(utf8.encode(line)), line);
+    final cut = utf8.encode('Жур').sublist(1) + utf8.encode('\n$line'); // первый байт «Ж» отрезан, как при чтении хвоста файла
+    expect(tailLines(decodeLogChunk(cut), 1), line);
   });
 }

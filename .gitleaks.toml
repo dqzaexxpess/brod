@@ -15,6 +15,8 @@ paths = [
   '''^core/refresh_test\.go$''',
   # фиктивный приватный ключ и публичный ключ сервера Cloudflare WARP (одинаков у всех, не секрет):
   '''^core/warp_test\.go$''',
+  # тот же фиктивный ключ в тесте brodctl warp export:
+  '''^cli/cli_test\.go$''',
   # тестовый ключ из набора тестов самого форка движка (встречается в исходниках автора), внутри патча:
   '''^patches/lx/0010-wireguard-client-bind-interrupt-on-close\.patch$''',
   '''^work/''',

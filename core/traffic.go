@@ -8,8 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 
+	"brod/engine"
 	"brod/store"
 )
 
@@ -40,6 +42,13 @@ type ConnView struct {
 	Up, Down  int64  // байт
 	Started   time.Time
 	Closed    time.Time // нулевое время — соединение открыто
+
+	// Сработавшее правило (только соединения TUN; app-вход идёт мимо таблицы правил пользователя). RuleLayer пуст, если движок правило не
+	// запомнил: не подошло ни одно, и действует итог режима (route.final).
+	RuleLayer string // user | builtin | ""
+	RuleNo    int    // номер правила пользователя в списке (с 1)
+	RuleTitle string
+	RuleText  string // описание правила от движка (условия)
 }
 
 // TrafficSample — отсчёт скорости за секунду.
@@ -89,6 +98,7 @@ func (c *Core) trafficLoop() {
 		case now := <-t.C:
 			up, dn := c.traffic.Total()
 			c.trafficTick(now, up, dn)
+			c.appTrafficTick(now)
 		}
 	}
 }
@@ -219,7 +229,30 @@ func (c *Core) connView(m *trafficcontrol.TrackerMetadata, closed bool) ConnView
 		v.Process = filepath.Base(md.ProcessInfo.ProcessPath)
 	}
 	v.Route, v.RouteName, v.Node = c.routeOf(m.Outbound, host)
+	if m.Rule != nil && md.Inbound == InboundTUN {
+		v.RuleLayer, v.RuleNo, v.RuleTitle, v.RuleText = c.connRule(m.Rule)
+	}
 	return v
+}
+
+// connRule сопоставляет правило, которое движок запомнил в соединении, с правилом пользователя: по месту в таблице маршрута (applyTUN
+// кладёт правила пользователя подряд и запоминает порядок), а не по тексту условий. Правила пользователя берутся из конфига, с которым
+// запущен движок, поэтому номер совпадает со списком, пока список не менялся (после «Применить» VPN перезапускается и соединения новые).
+func (c *Core) connRule(r adapter.Rule) (layer string, no int, title, text string) {
+	return connRuleIn(c.eng, c.cfg.tunMap, c.cfg.TUN.UserRules, r)
+}
+
+func connRuleIn(eng *engine.Engine, tmap tunRuleMap, rules []RouteRule, r adapter.Rule) (layer string, no int, title, text string) {
+	text = r.String()
+	idx := eng.RuleIndex(r)
+	if id, ok := tmap.ruleID(idx); ok {
+		for i, ur := range rules {
+			if ur.ID == id {
+				return "user", i + 1, ur.Title, text
+			}
+		}
+	}
+	return "builtin", 0, "", text
 }
 
 // routeOf определяет, куда пошло соединение: прямые идут в direct, остальное — в dispatch (цель по домену или активный узел).

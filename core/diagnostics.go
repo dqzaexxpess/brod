@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,9 @@ type diagEnv struct {
 	geo    geoURLs // адреса баз геолокации (nil — боевые)
 	traceV string  // адрес trace по IPv4/по имени
 	trace6 string
+	tcp    func(ctx context.Context, addr string) bool // прямое TCP-соединение (nil — настоящее)
+	adapts func() []netAdapter                         // адаптеры (nil — настоящие)
+	procs  func() []string                             // имена процессов (nil — настоящие)
 }
 
 func defaultDiagEnv() diagEnv {
@@ -120,10 +124,34 @@ func (c *Core) Diagnostics(ctx context.Context) DiagResult {
 	add := func(level, title, detail string) {
 		res.Findings = append(res.Findings, DiagFinding{level, title, detail})
 	}
+	ownTun := c.cfg.TUN.withDefaults().Interface
+	ads, procs := adaptersBounded(), processesBounded()
+	if env.adapts != nil {
+		ads = env.adapts()
+	}
+	if env.procs != nil {
+		procs = env.procs()
+	}
+	vpns := scanOtherVPN(procs, ads, ownTun)
+	otherVPN := anyIntercepts(vpns) // чужой VPN, похоже, ведёт трафик: адрес, DNS и пути проверок могут быть не теми
+	if len(vpns) > 0 {
+		if otherVPN {
+			// в предупреждение попадают только перехватывающие; пассивный адаптер (Radmin) рядом с Throne отдельной справкой, а не «может перехватывать»
+			add("warn", "Найден другой VPN", otherVPNNote(vpnTextsBy(vpns, true)))
+			if passive := vpnTextsBy(vpns, false); len(passive) > 0 {
+				add("info", "Найден виртуальный адаптер другой программы", otherVPNPassiveNote(passive))
+			}
+		} else {
+			add("info", "Найден виртуальный адаптер другой программы", otherVPNPassiveNote(vpnTexts(vpns)))
+		}
+	}
 	if tr, err := fetchTrace(ctx, env.http4, env.traceV); err == nil {
 		res.IP, res.Country, res.Colo, res.WarpOn = tr["ip"], strings.ToUpper(tr["loc"]), tr["colo"], tr["warp"] == "on" || tr["warp"] == "plus"
 	} else {
 		add("bad", "Нет доступа к интернету по IPv4", err.Error())
+		if class, text := c.diagReach(ctx, env, ads, ownTun); class != "" && class != reachOK {
+			add("bad", reachTitle(class), text)
+		}
 	}
 	res.Checks++
 	if tr, err := fetchTrace(ctx, env.http6, env.trace6); err == nil {
@@ -163,14 +191,20 @@ func (c *Core) Diagnostics(ctx context.Context) DiagResult {
 
 	switch {
 	case res.IP == "":
+	case !res.VPNOn && otherVPN:
+		add("info", "Brod выключен, но найден другой VPN", fmt.Sprintf("Сайты видят %s (%s). Это может быть адрес выхода другого VPN, а не ваш обычный адрес: чтобы узнать обычный, выключите его.", res.IP, res.Country))
 	case !res.VPNOn:
 		add("info", "VPN выключен", fmt.Sprintf("Сайты видят ваш обычный адрес %s (%s).", res.IP, res.Country))
+	case res.Mode == ModeBlocked && otherVPN:
+		add("info", "Режим «только заблокированное»", fmt.Sprintf("Обычные сайты видят %s (%s); через Brod идёт только заблокированное. Найден другой VPN: это может быть адрес его выхода, а не ваш обычный адрес.", res.IP, res.Country))
 	case res.Mode == ModeBlocked:
 		add("info", "Режим «только заблокированное»", fmt.Sprintf("Обычные сайты видят ваш адрес %s (%s); через VPN идёт только заблокированное — так и задумано.", res.IP, res.Country))
 	case res.ExitIP != "" && res.ExitIP == res.IP:
 		add("ok", "Сайты видят адрес выхода", fmt.Sprintf("%s (%s) — совпадает с адресом активного узла.", res.IP, res.Country))
 	case res.WarpOn:
 		add("ok", "Выход через Cloudflare WARP", fmt.Sprintf("Сайты видят адрес Cloudflare %s (%s).", res.IP, res.Country))
+	case res.ExitIP != "" && otherVPN:
+		add("warn", "Виден не адрес активного узла", fmt.Sprintf("Сайты видят %s, а активный узел выходит с %s. Найден другой VPN: трафик мог пойти через него, а не через узел.", res.IP, res.ExitIP))
 	case res.ExitIP != "":
 		add("warn", "Виден не адрес активного узла", fmt.Sprintf("Сайты видят %s, а активный узел выходит с %s. Возможно, трафик идёт мимо узла или узел с цепочкой через WARP.", res.IP, res.ExitIP))
 	default:
@@ -196,8 +230,58 @@ func (c *Core) Diagnostics(ctx context.Context) DiagResult {
 	}
 	if res.IP != "" {
 		res.Findings = append(res.Findings, geoFindings(geoInput{Sources: res.Geo, CFCountry: res.Country, VPNOn: res.VPNOn, Mode: res.Mode,
-			ResolverCountry: res.ResolverCountry, ResolverOrg: resolverOrg, Now: c.cfg.Now(), Local: time.Local})...)
+			ResolverCountry: res.ResolverCountry, ResolverOrg: resolverOrg, Now: c.cfg.Now(), Local: time.Local, OtherVPN: otherVPN})...)
 	}
 	res.TookMs = time.Since(start).Milliseconds()
 	return res
+}
+
+// reachTitle — заголовок вывода по классу доступности.
+func reachTitle(class string) string {
+	switch class {
+	case reachNone:
+		return "Сети нет совсем"
+	case reachUplink:
+		return "Роутер отвечает, интернета нет"
+	case reachPartial:
+		return "Выборочная блокировка"
+	}
+	return "Связь"
+}
+
+// diagReach отличает «сети нет совсем» от «выборочной блокировки», когда проба Cloudflare не прошла: шлюз и три публичных адреса по TCP.
+// Только прямые соединения, без прокси; потолок — пара секунд.
+func (c *Core) diagReach(ctx context.Context, env diagEnv, ads []netAdapter, ownTun string) (class, text string) {
+	gw := probeGateways(ctx, gatewaysOf(ads, ownTun))
+	targets := []string{"1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"}
+	oks := make([]bool, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			if env.tcp != nil {
+				oks[i] = env.tcp(cctx, t)
+				return
+			}
+			var d net.Dialer
+			if cn, err := d.DialContext(cctx, "tcp", t); err == nil {
+				cn.Close()
+				oks[i] = true
+			}
+		}()
+	}
+	wg.Wait()
+	n := 0
+	var failed []string
+	for i, ok := range oks {
+		if ok {
+			n++
+		} else {
+			failed = append(failed, "tcp "+targets[i])
+		}
+	}
+	return classifyReach(gw, n, len(targets), failed)
 }

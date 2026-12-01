@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"brod/engine"
 	"brod/prober"
 	"brod/store"
 )
@@ -82,7 +83,7 @@ func (c *Core) Nodes(q NodesQuery) ([]NodeView, error) {
 	for _, r := range recs {
 		h := hist[r.ID]
 		alive := !h.L2OK.IsZero() && now.Sub(h.L2OK) <= c.cfg.AltFresh && !(h.L2OK.Before(h.LastFail))
-		if q.Alive && !alive {
+		if q.Alive && !alive && !own[r.ID] { // свои серверы видны всегда, даже пока не проверены (иначе новый сервер пропадает до круга проверок)
 			continue
 		}
 		out = append(out, NodeView{NodeInfo: nodeInfo(r), L2At: h.L2OK, GoogleAPI: !h.GoogleOK.IsZero() && !h.GoogleOK.Before(h.L2OK.Add(-time.Hour)),
@@ -229,9 +230,13 @@ type SourceView struct {
 	UsedBytes   int64
 	TotalBytes  int64
 	Expire      time.Time
+	// Как загружается: свой User-Agent (пусто = стандартный) и отправка HWID устройства. Значение HWID не показывается никогда.
+	UserAgent string
+	HWID      bool
 	// Отдача за неделю (рейтинг источников, sourcerank.go): присутствующих узлов, из них проверено и ответило хотя бы раз; Rarely — автоматически обновляется редко.
 	Present, Checked, Alive int
 	Rarely                  bool
+	RouteProfile            string // id профиля маршрутизации, привязанного к источнику (пусто — нет)
 }
 
 func hostOnly(raw string) string {
@@ -251,12 +256,14 @@ func (c *Core) Sources() ([]SourceView, error) {
 	out := make([]SourceView, len(recs))
 	now := c.cfg.Now()
 	yields := c.sourceYields(now)
+	bind, _, _ := c.SourceRouteProfiles()
 	for i, r := range recs {
 		out[i] = SourceView{Name: r.ID, Host: hostOnly(r.URL), Priority: r.Priority, Enabled: r.Enabled, UserAdded: r.UserAdded,
 			LastFetch: r.LastFetch, LastOK: r.LastOK, LastErr: prober.Sanitize(r.LastErr), LastCount: r.LastCount,
-			Title: r.Title, UpdateHours: r.UpdateHours, UsedBytes: r.UsedBytes, TotalBytes: r.TotalBytes, Expire: r.Expire}
+			Title: r.Title, UpdateHours: r.UpdateHours, UsedBytes: r.UsedBytes, TotalBytes: r.TotalBytes, Expire: r.Expire, UserAgent: r.UserAgent, HWID: r.HWID}
 		y := yields[r.ID]
 		out[i].Present, out[i].Checked, out[i].Alive = y.Present, y.Checked, y.Alive
+		out[i].RouteProfile = bind[r.ID]
 		out[i].Rarely = r.Enabled && sourceIsDead(r, y, now)
 	}
 	return out, nil
@@ -285,6 +292,7 @@ func (c *Core) NodeLink(id string) (string, error) {
 // Допустимые настройки: ключ → проверка значения. Секреты (app.*, api.*) через этот путь недоступны.
 var settingRules = map[string]func(string) error{
 	SetDegradeAction:         degradeActionSetting,
+	SetAvoidRU:               boolSetting,
 	SetNotifyLevel:           notifyLevelSetting,
 	"security.hide_insecure": boolSetting,
 	SetViaWarp:               boolSetting,
@@ -294,6 +302,12 @@ var settingRules = map[string]func(string) error{
 	SetAutoGroup:             boolSetting,
 	SetKillswitch:            boolSetting,
 	SetFakeIP:                boolSetting,
+	SetQUICOpener:            quicOpenerSetting,
+	SetQUICOpenerCount:       quicOpenerCountSetting,
+	SetQUICOpenerLen:         quicOpenerLenSetting,
+	SetQUICOpenerTTL:         quicOpenerTTLSetting,
+	SetDesyncProbeDomains:    desyncProbeDomainsSetting,
+	SetDNSServers:            dnsServersSetting,
 	SetProxyLAN:              boolSetting,
 	SetAppsMode:              appsModeSetting,
 	SetWarpAuto:              boolSetting,
@@ -303,7 +317,15 @@ var settingRules = map[string]func(string) error{
 	SetWarpMTU:               warpMTUSetting,
 	SetWarpMaskHost:          warpMaskHostSetting,
 	SetWarpBrowser:           warpBrowserSetting,
+	SetWarpTransport:         warpTransportSetting,
+	SetWarpMasqueSNI:         warpMasqueSNISetting,
+	SetWarpMasqueVHTTP:       warpMasqueVHTTPSetting,
+	SetWarpMasqueHost:        warpMasqueHostSetting,
+	SetWarpMasquePort:        warpMasquePortSetting,
+	SetWarpRegHosts:          warpRegHostsSetting,
 	SetApps:                  appsSetting,
+	SetCheckAfterRefresh:     checkAfterRefreshSetting,
+	SetCheckAdaptive:         checkAdaptiveSetting,
 }
 
 // Per-app (Android): режим off | include (VPN только для выбранных приложений) | exclude (для всех, кроме выбранных) и список пакетов через запятую.
@@ -477,6 +499,9 @@ func (c *Core) Settings() (map[string]string, error) {
 	if _, set := all[SetNotifyLevel]; !set {
 		out[SetNotifyLevel] = "important"
 	}
+	if _, set := all[SetAvoidRU]; !set {
+		out[SetAvoidRU] = "1"
+	}
 	if _, set := all[SetKillswitch]; !set {
 		out[SetKillswitch] = "0"
 		if killswitchImplemented(runtime.GOOS) && killswitchDefaultOn(runtime.GOOS) {
@@ -486,6 +511,14 @@ func (c *Core) Settings() (map[string]string, error) {
 	if _, set := all[SetFakeIP]; !set {
 		out[SetFakeIP] = "0"
 	}
+	if _, set := all[SetQUICOpener]; !set {
+		out[SetQUICOpener] = engine.OpenerOff
+	}
+	for _, k := range []string{SetQUICOpenerCount, SetQUICOpenerLen, SetQUICOpenerTTL} {
+		if _, set := all[k]; !set {
+			out[k] = "0"
+		}
+	}
 	if _, set := all[SetProxyLAN]; !set {
 		out[SetProxyLAN] = "0"
 	}
@@ -494,6 +527,12 @@ func (c *Core) Settings() (map[string]string, error) {
 	}
 	if _, set := all[SetUpdateCheck]; !set {
 		out[SetUpdateCheck] = "1"
+	}
+	if _, set := all[SetCheckAfterRefresh]; !set {
+		out[SetCheckAfterRefresh] = CheckAfterRefreshAuto
+	}
+	if _, set := all[SetCheckAdaptive]; !set {
+		out[SetCheckAdaptive] = CheckAdaptiveOff
 	}
 	if _, set := all[SetViaWarp]; !set && c.warpOn {
 		out[SetViaWarp] = "1" // умолчание: цепочка включена, пока не выключена явно
@@ -513,6 +552,11 @@ func (c *Core) SetSetting(key, val, initiator string) error {
 	if key == SetAutoGroup && val == "1" {
 		return fmt.Errorf("%w: авто-группа ещё не реализована (v1); работает только ручной режим (P1)", ErrInvalid)
 	}
+	if key == SetWarpTransport {
+		if err := c.warpTransportAvailable(val); err != nil {
+			return err
+		}
+	}
 	if key == SetViaWarp && val == "1" && !c.warpOn {
 		return fmt.Errorf("%w: %s: WARP не настроен (нет файла аккаунта)", ErrInvalid, key)
 	}
@@ -521,6 +565,9 @@ func (c *Core) SetSetting(key, val, initiator string) error {
 	}
 	if key == SetViaWarp {
 		c.viaWarpMem.Store(viaWarpUnknown)
+	}
+	if isWarpProfileKey(key) {
+		_ = c.st.SetSetting(SetWarpProfileSource, "") // задано пользователем, не автоматикой
 	}
 	c.bus.Publish(store.Event{Kind: EvSetting, Initiator: initiator, Detail: key + "=" + val})
 	return nil

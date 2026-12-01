@@ -6,15 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"brod/core"
+	"brod/engine"
 	"brod/notify"
 	"brod/prober"
 	"brod/store"
 	"brod/supervisor"
+	"brod/warp"
 )
 
 // ---- DTO ----
@@ -162,11 +165,19 @@ func (s *Server) routes(m *http.ServeMux) {
 	m.HandleFunc("DELETE /v1/connections/{id}", s.closeConnection)
 	m.HandleFunc("GET /v1/backup", s.backupGet)
 	m.HandleFunc("POST /v1/backup", s.backupPost)
+	m.HandleFunc("GET /v1/webdav", s.webdavGet)
+	m.HandleFunc("PUT /v1/webdav", s.webdavPut)
+	m.HandleFunc("POST /v1/webdav/check", s.webdavCheck)
+	m.HandleFunc("POST /v1/webdav/upload", s.webdavUpload)
+	m.HandleFunc("POST /v1/webdav/fetch", s.webdavFetch)
 	m.HandleFunc("POST /v1/diagnostics", s.diagnostics)
 	m.HandleFunc("POST /v1/report", s.reportStart)
 	m.HandleFunc("GET /v1/report", s.reportGet)
 	m.HandleFunc("GET /v1/traffic", s.traffic)
 	m.HandleFunc("GET /v1/traffic/daily", s.trafficDaily)
+	m.HandleFunc("GET /v1/traffic/apps", s.trafficApps)
+	m.HandleFunc("PUT /v1/traffic/apps", s.trafficAppsSet)
+	m.HandleFunc("DELETE /v1/traffic/apps", s.trafficAppsClear)
 	m.HandleFunc("POST /v1/connect-best", s.connectBest)
 	m.HandleFunc("GET /v1/tg-proxies", s.tgList)
 	m.HandleFunc("POST /v1/tg-proxies", s.tgAdd)
@@ -197,8 +208,15 @@ func (s *Server) routes(m *http.ServeMux) {
 	m.HandleFunc("POST /v1/warp/reset", s.warpReset)
 	m.HandleFunc("PUT /v1/warp/params", s.warpParams)
 	m.HandleFunc("POST /v1/warp/register", s.registerWarp)
+	m.HandleFunc("POST /v1/warp/profile", s.warpProfile)
+	m.HandleFunc("POST /v1/warp/pick", s.warpPick)
+	m.HandleFunc("POST /v1/warp/masque/register", s.registerWarpMasque)
+	m.HandleFunc("POST /v1/warp/masque/probe", s.probeWarpMasque)
+	m.HandleFunc("POST /v1/warp/masque/pick", s.pickWarpMasque)
+	m.HandleFunc("PUT /v1/warp/masque/params", s.warpMasqueParams)
 	m.HandleFunc("POST /v1/ota/sources", s.otaSources)
 	m.HandleFunc("POST /v1/warp/import", s.importWarp)
+	m.HandleFunc("PUT /v1/warp/awg", s.warpAWG)
 	m.HandleFunc("POST /v1/notify-test", s.notifyTest)
 	m.HandleFunc("GET /v1/notifications", s.notifications)
 	m.HandleFunc("POST /v1/notifications/{id}/action", s.notificationAction)
@@ -208,6 +226,8 @@ func (s *Server) routes(m *http.ServeMux) {
 	m.HandleFunc("DELETE /v1/route-sets/{id}", s.userSetsDelete)
 	m.HandleFunc("GET /v1/route-rules", s.routeRulesGet)
 	m.HandleFunc("PUT /v1/route-rules", s.routeRulesPut)
+	m.HandleFunc("POST /v1/route-rules/test", s.routeRulesTest)
+	m.HandleFunc("POST /v1/desync/pick", s.desyncPick)
 	m.HandleFunc("GET /v1/update", s.updateGet)
 	m.HandleFunc("POST /v1/update/check", s.updateCheck)
 	m.HandleFunc("POST /v1/update/download", s.updateDownload)
@@ -219,6 +239,9 @@ func (s *Server) routes(m *http.ServeMux) {
 	m.HandleFunc("DELETE /v1/route-profiles/{id}", s.profilesDelete)
 	m.HandleFunc("POST /v1/route-profiles/{id}/activate", s.profilesActivate)
 	m.HandleFunc("GET /v1/route-profiles/{id}/share", s.profilesShare)
+	m.HandleFunc("GET /v1/route-offers", s.offersList)
+	m.HandleFunc("POST /v1/route-offers/{source}/accept", s.offerAccept)
+	m.HandleFunc("POST /v1/route-offers/{source}/dismiss", s.offerDismiss)
 	m.HandleFunc("POST /v1/killswitch/release", s.killswitchRelease)
 	m.HandleFunc("GET /v1/vpn", s.vpnGet)
 	m.HandleFunc("POST /v1/vpn", s.vpnSet)
@@ -227,9 +250,14 @@ func (s *Server) routes(m *http.ServeMux) {
 	m.HandleFunc("POST /v1/active/check", s.activeCheck)
 	m.HandleFunc("POST /v1/nodes/{id}/udp", s.nodeUDP)
 	m.HandleFunc("POST /v1/active/udp", s.activeUDP)
+	m.HandleFunc("POST /v1/service-check", s.serviceCheck)
+	m.HandleFunc("POST /v1/quic/test", s.quicTest)
+	m.HandleFunc("POST /v1/quic/apply", s.quicApply)
 	m.HandleFunc("GET /v1/sources", s.sources)
 	m.HandleFunc("POST /v1/sources", s.addSource)
 	m.HandleFunc("POST /v1/sources/{name}/enable", s.enableSource)
+	m.HandleFunc("POST /v1/sources/{name}/options", s.sourceOptions)
+	m.HandleFunc("PUT /v1/sources/{name}/route-profile", s.sourceRouteProfile)
 	m.HandleFunc("DELETE /v1/sources/{name}", s.deleteSource)
 	m.HandleFunc("GET /v1/source-candidates", s.candidates)
 	m.HandleFunc("POST /v1/source-candidates/scan", s.candidatesScan)
@@ -278,6 +306,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		if s.VPN != nil { // состояние VPN в том же ответе, опросу не нужен второй запрос
 			out["vpn"] = s.VPN.State()
 		}
+		// false только на Windows при запуске без службы (распакованный zip): туннель поднимется, но брандмауэр может резать трафик
+		out["windows_service"] = runningAsService()
 		addr, _, _ := s.core().AppProxy()
 		out["app_proxy"] = addr
 		out["warp"] = map[string]any{"enabled": st.WarpEnabled, "via_warp": st.ViaWarp, "down_min": st.WarpDownMin}
@@ -350,7 +380,9 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	out := map[string]any{"ok": true}
+	s.applyNodeProfile(out, id, caller(r))
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) flag(favorite bool) http.HandlerFunc {
@@ -472,29 +504,32 @@ func (s *Server) sources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type src struct {
-		Name        string     `json:"name"`
-		Host        string     `json:"host"`
-		Priority    int        `json:"priority"`
-		Enabled     bool       `json:"enabled"`
-		UserAdded   bool       `json:"user_added"`
-		LastFetch   *time.Time `json:"last_fetch,omitempty"`
-		LastOK      *time.Time `json:"last_ok,omitempty"`
-		LastErr     string     `json:"last_error,omitempty"`
-		LastCount   int        `json:"last_count"`
-		Title       string     `json:"title,omitempty"`
-		UpdateHours int        `json:"update_hours,omitempty"`
-		UsedBytes   int64      `json:"used_bytes,omitempty"`
-		TotalBytes  int64      `json:"total_bytes,omitempty"`
-		Expire      *time.Time `json:"expire,omitempty"`
-		Present     int        `json:"present"` // присутствующих узлов источника
-		Checked     int        `json:"checked"` // из них проверялось за неделю
-		Alive       int        `json:"alive"`   // из проверенных ответило хотя бы раз
-		Rarely      bool       `json:"rarely,omitempty"`
+		Name         string     `json:"name"`
+		Host         string     `json:"host"`
+		Priority     int        `json:"priority"`
+		Enabled      bool       `json:"enabled"`
+		UserAdded    bool       `json:"user_added"`
+		LastFetch    *time.Time `json:"last_fetch,omitempty"`
+		LastOK       *time.Time `json:"last_ok,omitempty"`
+		LastErr      string     `json:"last_error,omitempty"`
+		LastCount    int        `json:"last_count"`
+		Title        string     `json:"title,omitempty"`
+		UpdateHours  int        `json:"update_hours,omitempty"`
+		UsedBytes    int64      `json:"used_bytes,omitempty"`
+		TotalBytes   int64      `json:"total_bytes,omitempty"`
+		Expire       *time.Time `json:"expire,omitempty"`
+		Present      int        `json:"present"` // присутствующих узлов источника
+		Checked      int        `json:"checked"` // из них проверялось за неделю
+		Alive        int        `json:"alive"`   // из проверенных ответило хотя бы раз
+		Rarely       bool       `json:"rarely,omitempty"`
+		UserAgent    string     `json:"user_agent,omitempty"`
+		HWID         bool       `json:"hwid,omitempty"`          // отправляется ли HWID устройства (сам идентификатор не отдаётся)
+		RouteProfile string     `json:"route_profile,omitempty"` // id профиля маршрутизации, привязанного к источнику
 	}
 	out := make([]src, len(list))
 	for i, x := range list {
 		out[i] = src{x.Name, x.Host, x.Priority, x.Enabled, x.UserAdded, tp(x.LastFetch), tp(x.LastOK), x.LastErr, x.LastCount,
-			x.Title, x.UpdateHours, x.UsedBytes, x.TotalBytes, tp(x.Expire), x.Present, x.Checked, x.Alive, x.Rarely}
+			x.Title, x.UpdateHours, x.UsedBytes, x.TotalBytes, tp(x.Expire), x.Present, x.Checked, x.Alive, x.Rarely, x.UserAgent, x.HWID, x.RouteProfile}
 	}
 	writeJSON(w, 200, out)
 }
@@ -508,13 +543,26 @@ func (s *Server) addSource(w http.ResponseWriter, r *http.Request) {
 		URL      string `json:"url"`
 		Mirror   string `json:"mirror"`
 		Priority int    `json:"priority"`
+		// необязательно: свой User-Agent и отправка HWID (без полей — как раньше)
+		UserAgent string `json:"user_agent"`
+		HWID      bool   `json:"hwid"`
 	}
 	if !decode(w, r, &b) {
+		return
+	}
+	if err := core.ValidUserAgent(strings.TrimSpace(b.UserAgent)); err != nil {
+		fail(w, fmt.Errorf("%w: %v", core.ErrInvalid, err))
 		return
 	}
 	if err := s.core().AddSource(b.Name, b.URL, b.Mirror, b.Priority, caller(r)); err != nil {
 		fail(w, err)
 		return
+	}
+	if b.UserAgent != "" || b.HWID {
+		if err := s.core().SetSourceOptions(b.Name, b.UserAgent, b.HWID, caller(r)); err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	writeJSON(w, 201, map[string]any{"ok": true})
 }
@@ -530,6 +578,25 @@ func (s *Server) enableSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.core().SetSourceEnabled(r.PathValue("name"), b.On, caller(r)); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// sourceOptions задаёт источнику свой User-Agent и отправку HWID.
+func (s *Server) sourceOptions(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var b struct {
+		UserAgent string `json:"user_agent"`
+		HWID      bool   `json:"hwid"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	if err := s.core().SetSourceOptions(r.PathValue("name"), b.UserAgent, b.HWID, caller(r)); err != nil {
 		fail(w, err)
 		return
 	}
@@ -720,8 +787,11 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if (strings.HasPrefix(r.PathValue("key"), "tun.") || r.PathValue("key") == core.SetFakeIP) && s.VPN != nil {
+	if (strings.HasPrefix(r.PathValue("key"), "tun.") || r.PathValue("key") == core.SetFakeIP || r.PathValue("key") == core.SetDNSServers) && s.VPN != nil {
 		_, _ = s.VPN.Reload() // список приложений читается при создании ядра; включённый VPN перезапускается, выключенный подхватит при включении
+	}
+	if (r.PathValue("key") == core.SetQUICOpener || r.PathValue("key") == core.SetQUICOpenerCount || r.PathValue("key") == core.SetQUICOpenerLen || r.PathValue("key") == core.SetQUICOpenerTTL) && s.VPN != nil {
+		_, _ = s.VPN.Restart() // блок lx.sniff_guard читается при создании ядра
 	}
 	if r.PathValue("key") == core.SetProxyLAN && s.VPN != nil {
 		_, _ = s.VPN.Restart() // адрес прослушивания читается при создании ядра
@@ -842,6 +912,62 @@ func (s *Server) warpGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.core().WarpState())
 }
 
+// warpProfile отдаёт профиль wg-quick (AmneziaWG) из аккаунта WARP для переноса в другой клиент. Тело (всё необязательно): {"mask": "dns|stun|none",
+// "domain", "endpoint", "port", "mtu", "ipv4_only", "keepalive"}. Ответ содержит приватный ключ аккаунта, поэтому только владельцу.
+func (s *Server) warpProfile(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		Mask      string `json:"mask"`
+		Domain    string `json:"domain"`
+		Endpoint  string `json:"endpoint"`
+		Port      uint16 `json:"port"`
+		MTU       uint32 `json:"mtu"`
+		IPv4Only  bool   `json:"ipv4_only"`
+		Keepalive uint16 `json:"keepalive"`
+		Browser   string `json:"browser"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	conf, err := s.core().WarpProfileConf(warp.ConfOptions{Mask: in.Mask, MaskDomain: in.Domain, Endpoint: in.Endpoint, Port: in.Port, MTU: in.MTU, IPv4Only: in.IPv4Only, Keepalive: in.Keepalive, Browser: in.Browser})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"conf": conf})
+}
+
+// warpPick «подобрать и выдать»: пробует профили WARP на этой сети (без применения к самому Brod, долго: до минуты-двух) и отдаёт рабочие
+// по качеству и готовый .conf лучшего из выдаваемых. В .conf приватный ключ аккаунта: только владельцу, без кэша.
+func (s *Server) warpPick(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		Top        int    `json:"top"`
+		StopAtGood int    `json:"stop_at_good"`
+		Domain     string `json:"domain"`
+		MTU        uint32 `json:"mtu"`
+		IPv4Only   bool   `json:"ipv4_only"`
+		Keepalive  uint16 `json:"keepalive"`
+		Browser    string `json:"browser"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	res, err := s.core().WarpPick(r.Context(), core.WarpPickOptions{Top: in.Top, StopAtGood: in.StopAtGood,
+		Conf: warp.ConfOptions{MaskDomain: in.Domain, IPv4Only: in.IPv4Only, Keepalive: in.Keepalive, MTU: in.MTU, Browser: in.Browser}})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, res)
+}
+
 // warpScan подбирает профиль WARP под текущую сеть (долго: до минуты). apply — лучший сохранить и применить (ядро пересоздаётся).
 func (s *Server) warpScan(w http.ResponseWriter, r *http.Request) {
 	if !onlyUser(w, r) {
@@ -910,30 +1036,156 @@ func (s *Server) registerWarp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Replace bool `json:"replace"`
+		Replace bool   `json:"replace"`
+		Proxy   string `json:"proxy"` // socks5/http-прокси для регистрации, если прямой путь закрыт (не сохраняется)
 	}
 	_ = json.NewDecoder(r.Body).Decode(&in) // пустое тело — значения по умолчанию
-	if err := s.core().RegisterWarp(r.Context(), in.Replace); err != nil {
+	if err := s.core().RegisterWarpVia(r.Context(), in.Replace, in.Proxy); err != nil {
+		if errors.Is(err, core.ErrWarpRegister) {
+			writeErr(w, http.StatusBadGateway, err.Error()) // не наша ошибка: итог по шагам для человека
+			return
+		}
 		fail(w, err)
 		return
 	}
 	s.finishWarpChange(w)
 }
 
-// importWarp принимает готовый аккаунт WARP (тело: {"account": {...}, "replace": bool}) и пересоздаёт ядро.
+// registerWarpMasque заводит отдельное MASQUE-устройство WARP (WireGuard-аккаунт не меняется). Транспорт не переключается (настройка
+// warp.transport = masque), поэтому ядро перезапускается только если MASQUE уже выбран.
+func (s *Server) registerWarpMasque(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		Replace bool   `json:"replace"`
+		Proxy   string `json:"proxy"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	if err := s.core().RegisterWarpMasque(r.Context(), in.Replace, in.Proxy); err != nil {
+		if errors.Is(err, core.ErrWarpRegister) {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		fail(w, err)
+		return
+	}
+	if s.core().WarpTransport() == core.WarpTransportMasque {
+		s.finishWarpChange(w)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "restarted": false, "transport": s.core().WarpTransport()})
+}
+
+// probeWarpMasque проверяет MASQUE-устройство отдельным соединением, не переключая транспорт.
+func (s *Server) probeWarpMasque(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	res, err := s.core().ProbeWarpMasque(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := struct {
+		resultDTO
+		VHTTP string `json:"vhttp"` // с чем шла проба: auto | h3 | h2
+		SNI   string `json:"sni,omitempty"`
+		Host  string `json:"host,omitempty"`
+		Port  uint16 `json:"port,omitempty"`
+	}{resultDTO: resultFrom(res)}
+	if lp := s.core().WarpState().Masque.LastProbe; lp != nil {
+		out.VHTTP, out.SNI, out.Host, out.Port = lp.VHTTP, lp.SNI, lp.Host, lp.Port
+	}
+	writeJSON(w, 200, out)
+}
+
+// pickWarpMasque перебирает эндпоинт × SNI × версию HTTP (долго: до минуты). apply — лучшее сохранить в warp.masque_*; ядро пересоздаётся,
+// если MASQUE сейчас и есть транспорт WARP.
+func (s *Server) pickWarpMasque(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		Apply bool     `json:"apply"`
+		Hosts []string `json:"hosts"`
+		SNIs  []string `json:"snis"`
+		HTTP  []string `json:"http"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	res, err := s.core().PickWarpMasque(r.Context(), core.WarpMasquePickOptions{Apply: in.Apply, Hosts: in.Hosts, SNIs: in.SNIs, HTTP: in.HTTP})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if res.Applied && s.VPN != nil && s.core().WarpTransport() == core.WarpTransportMasque {
+		_, _ = s.VPN.Restart()
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, res)
+}
+
+// warpMasqueParams задаёт параметры MASQUE одной записью (тело: {"warp.masque_sni": "...", "warp.masque_vhttp": "h2", ...}); пустое значение
+// возвращает умолчание. Ядро пересоздаётся один раз.
+func (s *Server) warpMasqueParams(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var vals map[string]string
+	if !decode(w, r, &vals) {
+		return
+	}
+	if err := s.core().SetWarpMasqueParams(vals); err != nil {
+		fail(w, err)
+		return
+	}
+	if s.VPN != nil {
+		_, _ = s.VPN.Restart()
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// importWarp принимает готовый аккаунт WARP (тело: {"account": {...}, "replace": bool} либо {"text": "<JSON или .conf wg-quick>", "replace": bool})
+// и пересоздаёт ядро.
 func (s *Server) importWarp(w http.ResponseWriter, r *http.Request) {
 	if !onlyUser(w, r) {
 		return
 	}
 	var in struct {
 		Account json.RawMessage `json:"account"`
+		Text    string          `json:"text"`
 		Replace bool            `json:"replace"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Account) == 0 {
-		writeErr(w, http.StatusBadRequest, "нужно тело {\"account\": {...}}")
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || (len(in.Account) == 0 && strings.TrimSpace(in.Text) == "") {
+		writeErr(w, http.StatusBadRequest, "нужно тело {\"account\": {...}} или {\"text\": \"...\"}")
 		return
 	}
-	if err := s.core().ImportWarp(in.Account, in.Replace); err != nil {
+	raw := []byte(in.Text)
+	if len(in.Account) > 0 {
+		raw = in.Account
+	}
+	if err := s.core().ImportWarp(raw, in.Replace); err != nil {
+		fail(w, err)
+		return
+	}
+	s.finishWarpChange(w)
+}
+
+// warpAWG задаёт свои параметры AmneziaWG (тело: {"awg": {"jc": "4", "jmin": "40", ...}}); пустой объект или null очищает их и возвращает
+// встроенную маскировку. Ядро пересоздаётся.
+func (s *Server) warpAWG(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		AWG map[string]string `json:"awg"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if err := s.core().SetWarpAWG(in.AWG); err != nil {
 		fail(w, err)
 		return
 	}
@@ -1105,6 +1357,23 @@ func (s *Server) activeUDP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
+// serviceCheck — проверка сервисов (ChatGPT, Gemini, Netflix, YouTube Premium) и типа адреса через текущий активный выход.
+func (s *Server) serviceCheck(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	rep, err := s.core().ServiceCheckNow(r.Context())
+	switch {
+	case errors.Is(err, core.ErrServiceCheckBusy):
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	case err != nil && !errors.Is(err, r.Context().Err()):
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, rep)
+}
+
 func (s *Server) vpnSet(w http.ResponseWriter, r *http.Request) {
 	if !onlyUser(w, r) {
 		return
@@ -1205,6 +1474,55 @@ func (s *Server) routeRulesGet(w http.ResponseWriter, r *http.Request) {
 		countries = []core.CountryInfo{}
 	}
 	writeJSON(w, 200, map[string]any{"rules": rs, "sets": sets, "via": s.core().RouteViaStates(), "countries": countries})
+}
+
+// routeRulesTest: «проверить правило» — какое правило и какой выход сработают для домена, IP или процесса, без соединения.
+// Тело: {"target": "example.com[:443]", "kind"?, "port"?, "network"?, "process"?}.
+func (s *Server) routeRulesTest(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in core.RuleTestReq
+	if !decode(w, r, &in) {
+		return
+	}
+	res, err := s.core().RuleTest(in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+// desyncPick — автоподбор профиля desync под сеть (core/desyncpick.go). Тело: {"domains"?: [...], "top"?: N, "apply"?: bool}. Подбор долгий
+// (десятки секунд), идёт, пока клиент ждёт: обрыв запроса его останавливает. С apply победитель записывается в правило шаблона
+// «Обход DPI без VPN», и включённый VPN перезапускается, как после правки правил.
+func (s *Server) desyncPick(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in core.DesyncPickReq
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	res, err := s.core().DesyncPick(r.Context(), in, caller(r))
+	switch {
+	case errors.Is(err, core.ErrDesyncPickBusy):
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	case err != nil:
+		fail(w, err)
+		return
+	}
+	out := map[string]any{"pick": res}
+	if res.Applied && s.VPN != nil {
+		st, err := s.VPN.Reload()
+		out["vpn"] = st
+		if err != nil {
+			out["reload_error"] = err.Error()
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 // routeRulesPut заменяет весь список правил (порядок = приоритет) и применяет: включённый VPN перезапускается.
@@ -1378,6 +1696,11 @@ type connDTO struct {
 	Down      int64      `json:"down"`
 	Started   time.Time  `json:"started"`
 	Closed    *time.Time `json:"closed,omitempty"`
+	// сработавшее правило (соединения TUN): user — правило пользователя (rule_no — номер в списке), builtin — встроенное; пусто — итог режима
+	RuleLayer string `json:"rule_layer,omitempty"`
+	RuleNo    int    `json:"rule_no,omitempty"`
+	RuleTitle string `json:"rule_title,omitempty"`
+	RuleText  string `json:"rule_text,omitempty"`
 }
 
 // connections: открытые соединения (новые первыми); ?closed=1 добавляет недавно закрытые, ?limit=N.
@@ -1389,7 +1712,8 @@ func (s *Server) connections(w http.ResponseWriter, r *http.Request) {
 	out := make([]connDTO, len(list))
 	for i, c := range list {
 		out[i] = connDTO{ID: c.ID, Network: c.Network, Inbound: c.Inbound, Source: c.Source, Dest: c.Dest, Process: c.Process, Route: c.Route,
-			RouteName: c.RouteName, Node: c.Node, Up: c.Up, Down: c.Down, Started: c.Started, Closed: tp(c.Closed)}
+			RouteName: c.RouteName, Node: c.Node, Up: c.Up, Down: c.Down, Started: c.Started, Closed: tp(c.Closed),
+			RuleLayer: c.RuleLayer, RuleNo: c.RuleNo, RuleTitle: c.RuleTitle, RuleText: c.RuleText}
 	}
 	writeJSON(w, 200, out)
 }
@@ -1502,6 +1826,7 @@ func (s *Server) connectBest(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	s.applyNodeProfile(map[string]any{}, v.ID, caller(r))
 	writeJSON(w, 200, nodeFromView(v))
 }
 
@@ -1527,6 +1852,69 @@ func (s *Server) trafficDaily(w http.ResponseWriter, r *http.Request) {
 		out[i] = day{d.Day, d.Up, d.Down, d.VPNUp, d.VPNDown}
 	}
 	writeJSON(w, 200, out)
+}
+
+// trafficApps: статистика трафика по программам (локально; учёт по умолчанию выключен): топ за сегодня и за ?days=N (по умолчанию 7).
+func (s *Server) trafficApps(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	rep, err := s.core().AppTraffic(qInt(r, "days", 7), qInt(r, "limit", 50))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	type app struct {
+		App  string `json:"app"`
+		Up   int64  `json:"up"`
+		Down int64  `json:"down"`
+	}
+	conv := func(in []store.AppTraffic) []app {
+		out := make([]app, len(in))
+		for i, a := range in {
+			out[i] = app{a.App, a.Up, a.Down}
+		}
+		return out
+	}
+	writeJSON(w, 200, map[string]any{"enabled": rep.Enabled, "keep_days": rep.KeepDays, "days": rep.Days, "today": conv(rep.Today), "range": conv(rep.Range)})
+}
+
+// trafficAppsSet: включить или выключить учёт: {"enabled": true}. Имя процесса движок определяет с запуска ядра, поэтому при включённом VPN
+// он перезапускается (кроме Windows, где имя определяется всегда).
+func (s *Server) trafficAppsSet(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	was := s.core().StatsAppsEnabled()
+	if err := s.core().SetStatsApps(in.Enabled, caller(r)); err != nil {
+		fail(w, err)
+		return
+	}
+	out := map[string]any{"ok": true, "enabled": in.Enabled}
+	if in.Enabled && !was && runtime.GOOS != "windows" && s.VPN != nil {
+		if _, err := s.VPN.Reload(); err != nil {
+			out["reload_error"] = err.Error()
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// trafficAppsClear: удалить всю статистику по программам.
+func (s *Server) trafficAppsClear(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	if err := s.core().ClearAppTraffic(); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // diagnostics: «что видят сайты» — внешний адрес, страна, IPv6, DNS-резолвер и выводы; выполняется по запросу (несколько секунд).
@@ -1596,6 +1984,99 @@ func (s *Server) backupPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, out)
+}
+
+// ---- резервная копия в WebDAV (core/webdav.go) ----
+
+func webdavJSON(c core.WebDAVConfig) map[string]any {
+	return map[string]any{"url": c.URL, "user": c.User, "has_password": c.HasPass, "has_passphrase": c.HasPassphrase, "insecure": c.Insecure, "file": core.WebDAVFileName}
+}
+
+func remoteJSON(r core.WebDAVRemote) map[string]any {
+	out := map[string]any{"exists": r.Exists, "size": r.Size}
+	if !r.Modified.IsZero() {
+		out["modified"] = r.Modified.Unix()
+	}
+	return out
+}
+
+// webdavGet: настройки WebDAV; пароль не отдаётся никогда, только has_password.
+func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	writeJSON(w, 200, webdavJSON(s.core().WebDAV()))
+}
+
+// webdavPut: сохранить адрес, логин и пароль: {"url","user","password"}; password опущен — прежний остаётся, пустой url — стереть настройки.
+func (s *Server) webdavPut(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		URL      string  `json:"url"`
+		User     string  `json:"user"`
+		Password *string `json:"password"`
+		// Passphrase: парольная фраза шифрования копии; опущена — прежняя остаётся, пустая — шифрование выключается
+		Passphrase *string `json:"passphrase"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if err := s.core().SetWebDAV(in.URL, in.User, in.Password); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.core().SetWebDAVPassphrase(in.Passphrase); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, webdavJSON(s.core().WebDAV()))
+}
+
+// webdavCheck: проверить доступ и узнать, есть ли на сервере копия.
+func (s *Server) webdavCheck(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	rem, err := s.core().WebDAVStat(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, remoteJSON(rem))
+}
+
+// webdavUpload: собрать копию и отправить на сервер.
+func (s *Server) webdavUpload(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	rem, err := s.core().WebDAVUpload(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, remoteJSON(rem))
+}
+
+// webdavFetch: скачать копию с сервера и отдать как GET /v1/backup; ничего не применяет (применение: POST /v1/backup после подтверждения).
+func (s *Server) webdavFetch(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var in struct {
+		Passphrase string `json:"passphrase"` // не сохраняется: для копии, зашифрованной на другом устройстве
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	b, err := s.core().WebDAVFetch(r.Context(), in.Passphrase)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, b)
 }
 
 // ---- прокси для Telegram (вкладка «Прокси») ----
@@ -1773,4 +2254,59 @@ func (s *Server) chainCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"hops": hops})
+}
+
+// quicTest — замер QUIC Opener на сети (quictest.go): узел hysteria2/tuic пробуется поочерёдно с каждым вариантом приманки во временном
+// движке, работающий VPN не затрагивается. Долго: до нескольких минут (общий предел 4 минуты). modes — варианты «режим[:cN][:lN][:tN]»
+// списком; пусто — набор по умолчанию. timeout_ms — предел одной попытки.
+func (s *Server) quicTest(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var b struct {
+		Node      string   `json:"node"`
+		All       bool     `json:"all"`
+		Modes     []string `json:"modes"`
+		Repeats   int      `json:"repeats"`
+		TimeoutMs int      `json:"timeout_ms"`
+		MaxNodes  int      `json:"max_nodes"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &b) {
+		return
+	}
+	variants, err := engine.ParseOpenerVariants(strings.Join(b.Modes, ","))
+	if err != nil {
+		fail(w, fmt.Errorf("%w: %v", core.ErrInvalid, err))
+		return
+	}
+	rep, err := s.core().QUICTest(r.Context(), core.QUICTestOptions{Node: b.Node, All: b.All, Variants: variants, Repeats: b.Repeats,
+		Timeout: time.Duration(b.TimeoutMs) * time.Millisecond, MaxNodes: b.MaxNodes})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, rep)
+}
+
+// quicApply применяет вариант приманки (запись вида on_v2:c3:l600): пишет четыре настройки quic.opener* и один раз перезапускает ядро.
+func (s *Server) quicApply(w http.ResponseWriter, r *http.Request) {
+	if !onlyUser(w, r) {
+		return
+	}
+	var b struct {
+		Variant string `json:"variant"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	vals, err := s.core().ApplyQUICVariant(b.Variant, caller(r))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if s.VPN != nil {
+		_, _ = s.VPN.Restart() // блок lx.sniff_guard читается при создании ядра
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "settings": vals})
 }

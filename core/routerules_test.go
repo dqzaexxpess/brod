@@ -233,3 +233,64 @@ func TestTLSFragmentOptions(t *testing.T) {
 		t.Fatal("параметры дробления не попали в конфиг")
 	}
 }
+
+// Шаблон «Обход DPI без VPN» из приложения (extras.dart, dpiBypassRules): блок QUIC и прямое соединение с обходом DPI; движок принимает конфиг,
+// block стоит раньше direct, а условия udp/443 и домены попали в правило.
+func TestDPIBypassTemplate(t *testing.T) {
+	doms := []string{"youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com", "googlevideo.com", "ggpht.com", "youtubei.googleapis.com"}
+	direct := RouteRule{ID: "d", Enabled: true, Action: ActionDirect, Match: RouteMatch{DomainSuffix: doms}, TLSRecordFragment: true}
+	if TLSSpoofSupported() {
+		direct.TLSRecordFragment = false
+		direct.TLSSpoof = "www.cloudflare.com"
+	}
+	rules := []RouteRule{
+		{ID: "q", Enabled: true, Action: ActionBlock, Match: RouteMatch{Network: "udp", Port: []int{443}, DomainSuffix: doms}},
+		direct,
+	}
+	for _, r := range rules {
+		if err := r.validate(); err != nil {
+			t.Fatalf("%s: %v", r.ID, err)
+		}
+	}
+	m, raw := tunCfg(t, TUNConfig{Mode: ModeBlocked, UserRules: rules})
+	if err := engine.ValidateConfig([]byte(raw)); err != nil {
+		t.Fatalf("движок не принял шаблон: %v\n%s", err, raw)
+	}
+	iq, id := -1, -1
+	for i, r := range routeRules(m) {
+		if r["network"] == "udp" && r["action"] == "reject" {
+			iq = i
+		}
+		if r["outbound"] == OutDirect && (r["tls_spoof"] != nil || r["tls_record_fragment"] != nil) {
+			id = i
+		}
+	}
+	if iq < 0 || id < 0 || iq > id {
+		t.Fatalf("порядок или наличие правил: quic=%d direct=%d\n%s", iq, id, raw)
+	}
+}
+
+// Шаблон «Обход DPI без VPN» на Linux (extras.dart: dpiBypassRules(linux: true)): прямое правило с desync (профиль auto) вместо подмены SNI;
+// движок принимает конфиг, а список доменов в Go (DPIBypassDomains, им пользуется автоподбор) совпадает с шаблоном приложения.
+func TestDPIBypassTemplateDesync(t *testing.T) {
+	doms := []string{"youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com", "googlevideo.com", "ggpht.com", "youtubei.googleapis.com"}
+	if strings.Join(DPIBypassDomains, ",") != strings.Join(doms, ",") {
+		t.Fatalf("DPIBypassDomains разошёлся с шаблоном приложения: %v", DPIBypassDomains)
+	}
+	direct := RouteRule{ID: "d", Enabled: true, Action: ActionDirect, Match: RouteMatch{DomainSuffix: doms}, Desync: &DesyncRule{Profile: DesyncAuto}}
+	if err := direct.validate(); err != nil {
+		t.Fatal(err)
+	}
+	_, raw := tunCfg(t, TUNConfig{Mode: ModeBlocked, UserRules: []RouteRule{direct}})
+	if err := engine.ValidateConfig([]byte(raw)); err != nil {
+		t.Fatalf("движок не принял шаблон с desync: %v\n%s", err, raw)
+	}
+	if !strings.Contains(raw, `"desync"`) {
+		t.Fatal("desync не попал в конфиг")
+	}
+	// со старым приёмом вместе — отказ (в приложении шаблон на Linux его не ставит)
+	direct.TLSSpoof = "www.cloudflare.com"
+	if err := direct.validate(); err == nil {
+		t.Fatal("desync вместе с tls_spoof принят")
+	}
+}

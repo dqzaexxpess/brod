@@ -6,6 +6,11 @@ plugins {
 
 android {
     namespace = "dev.godbtw.brod"
+
+    // resValue brod_tv (ТВ-сборка) в defaultConfig: без этого AGP отвергает его («custom resource values, but the feature is disabled»)
+    buildFeatures {
+        resValues = true
+    }
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -27,6 +32,9 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // ТВ-сборка (scripts/build-android-local.sh tv|tv-apk ставит BROD_TV=1): ядро узнаёт об этом при старте и берёт обновления из ТВ-манифеста
+        // под ключом android-tv-arm64 (CoreHost.kt -> Androidcore.setTVBuild). Dart-флаг BROD_TV до Kotlin и Go не доходит, а ядро стартует и без интерфейса.
+        resValue("bool", "brod_tv", if (System.getenv("BROD_TV") == "1") "true" else "false")
     }
 
     // Подпись release: постоянный ключ из окружения (CI, секреты репозитория). Без него release-сборка падает (APK с отладочным ключом

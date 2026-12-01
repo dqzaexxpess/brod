@@ -111,6 +111,7 @@ class _AppsPageState extends State<AppsPage> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
           child: TextField(
+            onTapOutside: dropFocus,
             decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Найти приложение', isDense: true, border: OutlineInputBorder()),
             onChanged: (v) => setState(() => _q = v),
           ),

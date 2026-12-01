@@ -208,8 +208,10 @@ func (c *Core) Refresh(ctx context.Context, initiator string) (RefreshReport, er
 			skipped++
 			continue
 		}
-		srcs = append(srcs, aggregator.Source{Name: r.ID, URL: r.URL, Mirror: r.Mirror, Priority: r.Priority,
-			Known: revOK && !r.LastOK.IsZero() && r.LastErr == "" && r.LastCount > 0})
+		src := aggregator.Source{Name: r.ID, URL: r.URL, Mirror: r.Mirror, Priority: r.Priority,
+			Known: revOK && !r.LastOK.IsZero() && r.LastErr == "" && r.LastCount > 0}
+		c.applyFetchOpts(&src, r)
+		srcs = append(srcs, src)
 		lastCount[r.ID] = r.LastCount
 	}
 	stamp := start.UnixNano()
@@ -253,6 +255,7 @@ func (c *Core) Refresh(ctx context.Context, initiator string) (RefreshReport, er
 	c.purge()
 	c.housekeeping()
 	c.invalidateCounts()
+	c.checkNodeDrift()
 	after, present, err := c.counts()
 	if err != nil {
 		return rep, err
@@ -266,6 +269,9 @@ func (c *Core) Refresh(ctx context.Context, initiator string) (RefreshReport, er
 	}
 	c.bus.Publish(store.Event{Kind: EvRefresh, Initiator: initiator,
 		Detail: fmt.Sprintf("источников %d (сбоев %d, пропущено по периоду источника %d, без живых узлов за неделю %d), новых узлов %d, всего %d, доступно %d", len(rep.Sources), failed, skipped, skippedDead, rep.Added, rep.Total, rep.Present)})
+	if initiator != "auto" && ctx.Err() == nil && c.checkAfterRefresh(initiator) {
+		c.KickCheck() // плановое обновление просит круг само (refreshLoop); здесь — ручное при check.after_refresh=all
+	}
 	return rep, ctx.Err()
 }
 
@@ -347,6 +353,9 @@ func (c *Core) ingestResult(ctx context.Context, res aggregator.Result, stamp in
 				exp = time.Unix(m.Expire, 0)
 			}
 			c.noteSubscription(name, m.Title, m.Upload+m.Download, m.Total, exp)
+		}
+		if m.Routing != "" {
+			c.offerRouting(name, m.Routing)
 		}
 	}
 	if nodes > 0 { // источник, отдавший только прокси Telegram, не должен «убивать» свои прежние узлы
@@ -619,6 +628,7 @@ func (c *Core) RemoveSource(name, initiator string) error {
 	if err := c.st.DeleteSource(name); err != nil {
 		return err
 	}
+	c.dropSourceRouting(name)
 	c.bus.Publish(store.Event{Kind: EvSource, Initiator: initiator, Detail: "удалён " + name})
 	return nil
 }

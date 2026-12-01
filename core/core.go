@@ -36,10 +36,16 @@ type Core struct {
 	eng *engine.Engine
 	bus *Bus
 
+	svcBusy    atomic.Bool // идёт проверка сервисов (одна за раз)
+	desyncBusy atomic.Bool // идёт автоподбор desync (одна за раз)
+
 	traffic        *trafficcontrol.Manager                            // учёт соединений и байт движка
 	trafficAdd     func(day string, up, dn, vpnUp, vpnDn int64) error // запись суточного трафика; nil — база (подмена в тестах)
 	trafficSamples trafficRing
-	vpnClosedMu    sync.Mutex // учёт «через VPN» среди закрытых соединений
+	webdavHTTP     *http.Client                                    // подмена клиента WebDAV в тестах (nil — обычный с таймаутом)
+	appStats       appAcc                                          // трафик по программам (trafficapps.go)
+	appTrafficAdd  func(day string, add map[string][2]int64) error // подмена записи в тестах
+	vpnClosedMu    sync.Mutex                                      // учёт «через VPN» среди закрытых соединений
 	vpnClosedSeen  map[string]struct{}
 	vpnClosedUp    int64
 	vpnClosedDn    int64
@@ -70,14 +76,15 @@ type Core struct {
 
 	dnsSet bool // DNS системы направлен в TUN (нужно сбросить при остановке)
 
-	act             activityState // что демон делает сейчас (индикация в приложении)
-	refreshMu       sync.Mutex    // один Refresh за раз
-	checkMu         sync.Mutex    // один круг проверок за раз
-	kick            chan struct{}
-	tgKick          chan struct{} // просьба провести круг проверки прокси Telegram
-	standby         standbyState  // горячий резерв (standby.go)
-	nodeCheckActive atomic.Bool   // идёт круг проверки узлов (прокси Telegram на это время не проверяются)
-	tgProxyMu       sync.Mutex    // один круг проверки прокси Telegram за раз
+	act              activityState // что демон делает сейчас (индикация в приложении)
+	refreshMu        sync.Mutex    // один Refresh за раз
+	checkMu          sync.Mutex    // один круг проверок за раз
+	kick             chan struct{}
+	tgKick           chan struct{} // просьба провести круг проверки прокси Telegram
+	standby          standbyState  // горячий резерв (standby.go)
+	massTimeoutUntil atomic.Int64  // unix-наносекунды: до этого момента проверки считаются идущими «в массовых таймаутах» (check.adaptive)
+	nodeCheckActive  atomic.Bool   // идёт круг проверки узлов (прокси Telegram на это время не проверяются)
+	tgProxyMu        sync.Mutex    // один круг проверки прокси Telegram за раз
 
 	// подменяемые в тестах участки загрузки подписок (nil = настоящие)
 	directFetch Fetcher
@@ -97,43 +104,52 @@ type Core struct {
 	targetByTag map[string]string       // тег switch'а цели → идентификатор цели
 	tstate      map[string]*targetState // оперативное состояние целей
 
-	mu       sync.Mutex
-	nodeSrv  *nodeServers      // домены серверов узлов для DNS «local»; nil — без TUN
-	reg      map[string]string // NodeID → тег в движке: узлы, зарегистрированные сейчас
-	selected map[string]string // область (store.ScopeActive, store.TargetScope(id)) → NodeID/«direct»/«warp»
+	mu         sync.Mutex
+	nodeSrv    *nodeServers      // домены серверов узлов для DNS «local»; nil — без TUN
+	regSig     map[string]string // NodeID → отпечаток параметров, с которыми узел зарегистрирован (nodedrift.go)
+	driftGone  map[string]bool   // выбранные узлы, о пропаже которых из источников уже сообщено
+	driftTimer atomic.Bool       // отложенная сверка узлов запланирована
+	reg        map[string]string // NodeID → тег в движке: узлы, зарегистрированные сейчас
+	selected   map[string]string // область (store.ScopeActive, store.TargetScope(id)) → NodeID/«direct»/«warp»
 
-	startedAt     time.Time
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	loopsMu       sync.Mutex
-	loops         map[string]int // работающие фоновые задания по имени (для журнала долгой остановки)
-	appUser       string
-	warpOn        bool       // аккаунт WARP загружен, endpoint поднят
-	chainMu       sync.Mutex // вспомогательные звенья цепочек в движке (chain.go)
-	chainHelpers  map[string]bool
-	restored      *restoredActive          // итог restoreActive до первого Start
-	auth          atomic.Pointer[authSnap] // снимок токенов для Authenticate/CallerActive (authcache.go)
-	viaWarpMem    atomic.Int32             // кэш настройки check.via_warp (viaWarpUnknown/On/Off); сбрасывается при её записи
-	warpAcc       *warp.Account            // аккаунт для подбора профилей (warpscan.go); nil — WARP не настроен
-	lastOnlineRaw string                   // последний идентификатор сети, отличный от «offline» (под netMu)
-	chainWatchMu  sync.Mutex               // следит за звеньями активной цепочки (chainwatch.go)
-	chainFails    map[string]int           // «цепочка|звено» → подряд проваленных проверок
-	chainWarned   map[string]bool          // о каких звеньях уже сообщили
-	reattachAt    atomic.Int64             // unix-нс возврата в ту же сотовую сеть после потери связи: провалы до этого момента не мешают проверкам
-	warpChecked   atomic.Bool              // была хотя бы одна проверка WARP (warpCheck)
-	warpLastOK    atomic.Bool              // последняя проверка WARP успешна
-	wsMu          sync.Mutex               // идёт подбор профиля WARP (warpscan.go)
-	wsRunning     bool
-	discoverMu    sync.Mutex // идёт проход автопоиска источников (discover.go)
-	yieldMu       sync.Mutex // рейтинг источников (sourcerank.go)
-	yield         map[string]store.SourceYield
-	yieldAt       time.Time
-	warpApplyMu   sync.Mutex  // applyWarpProfile: один перезапуск на один профиль
-	warpApplied   WarpProfile // профиль, по которому перезапуск уже запрошен
-	warpDown      atomic.Bool // WARP не отвечает: цепочка через него временно отключена (настройка check.via_warp не меняется)
-	warpFails     int         // подряд проваленных проверок WARP (только цикл warpLoop)
-	warpOKs       int         // подряд успешных проверок, пока WARP считается упавшим
-	appPass       string
+	startedAt       time.Time
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	loopsMu         sync.Mutex
+	loops           map[string]int // работающие фоновые задания по имени (для журнала долгой остановки)
+	appUser         string
+	warpOn          bool       // аккаунт WARP загружен, endpoint поднят
+	chainMu         sync.Mutex // вспомогательные звенья цепочек в движке (chain.go)
+	chainHelpers    map[string]bool
+	restored        *restoredActive          // итог restoreActive до первого Start
+	auth            atomic.Pointer[authSnap] // снимок токенов для Authenticate/CallerActive (authcache.go)
+	viaWarpMem      atomic.Int32             // кэш настройки check.via_warp (viaWarpUnknown/On/Off); сбрасывается при её записи
+	warpAcc         *warp.Account            // аккаунт для подбора профилей (warpscan.go); nil — WARP не настроен
+	lastOnlineRaw   string                   // последний идентификатор сети, отличный от «offline» (под netMu)
+	chainWatchMu    sync.Mutex               // следит за звеньями активной цепочки (chainwatch.go)
+	chainFails      map[string]int           // «цепочка|звено» → подряд проваленных проверок
+	chainWarned     map[string]bool          // о каких звеньях уже сообщили
+	reattachAt      atomic.Int64             // unix-нс возврата в ту же сотовую сеть после потери связи: провалы до этого момента не мешают проверкам
+	warpChecked     atomic.Bool              // была хотя бы одна проверка WARP (warpCheck)
+	warpLastOK      atomic.Bool              // последняя проверка WARP успешна
+	quicTestMu      sync.Mutex               // идёт замер QUIC Opener (quictest.go)
+	quicTestRunning bool
+	wsMu            sync.Mutex // идёт подбор профиля WARP (warpscan.go)
+	wsRunning       bool
+	masqueMu        sync.Mutex // последние проба и подбор MASQUE (warpmasque.go)
+	masqueLast      *WarpMasqueProbe
+	masqueLastPick  *WarpMasquePickResult
+	masquePicking   atomic.Bool
+	discoverMu      sync.Mutex // идёт проход автопоиска источников (discover.go)
+	yieldMu         sync.Mutex // рейтинг источников (sourcerank.go)
+	yield           map[string]store.SourceYield
+	yieldAt         time.Time
+	warpApplyMu     sync.Mutex  // applyWarpProfile: один перезапуск на один профиль
+	warpApplied     WarpProfile // профиль, по которому перезапуск уже запрошен
+	warpDown        atomic.Bool // WARP не отвечает: цепочка через него временно отключена (настройка check.via_warp не меняется)
+	warpFails       int         // подряд проваленных проверок WARP (только цикл warpLoop)
+	warpOKs         int         // подряд успешных проверок, пока WARP считается упавшим
+	appPass         string
 }
 
 // New открывает базу, поднимает движок с app-входом и пустым switch'ем active. Фоновые задания запускает Start.
@@ -161,6 +177,11 @@ func New(cfg Config) (*Core, error) {
 		st.Close()
 		return nil, err
 	}
+	if acc != nil && warpAccountForTransport(acc, cfg.WarpTransport) == nil {
+		// в аккаунте нет данных выбранного транспорта: WARP выключен (молчаливый откат на другой транспорт скрыл бы причину)
+		log.Printf("WARP: транспорт %s выбран, но в аккаунте нет его данных (brodctl warp masque register или смена warp.transport): WARP выключен", WarpTransportOf(cfg.WarpTransport))
+		acc = nil
+	}
 	if v, _, _ := st.Setting(SetProxyLAN); v == "1" && cfg.AppListen == "" {
 		cfg.AppListen = "0.0.0.0" // раздача в локальную сеть
 	}
@@ -168,6 +189,26 @@ func New(cfg Config) (*Core, error) {
 		if v, _, _ := st.Setting(SetFakeIP); v == "1" {
 			cfg.TUN.FakeIP = true
 		}
+	}
+	if cfg.QUICOpener == "" {
+		v, _, _ := st.Setting(SetQUICOpener)
+		cfg.QUICOpener, _ = engine.NormalizeOpener(v) // значение проверено при записи; испорченное из базы читается как off
+		for k, dst := range map[string]*int{SetQUICOpenerCount: &cfg.QUICOpenerCount, SetQUICOpenerLen: &cfg.QUICOpenerLen, SetQUICOpenerTTL: &cfg.QUICOpenerTTL} {
+			v, _, _ := st.Setting(k)
+			*dst = settingInt(v)
+		}
+	}
+	if cfg.TUN.Enabled && cfg.TUN.DNSServers == nil {
+		if v, _, _ := st.Setting(SetDNSServers); v != "" {
+			if specs, err := parseDNSServers(v); err == nil { // значение проверено при записи; испорченное из базы просто не применяется
+				cfg.TUN.DNSServers = specs
+			} else {
+				log.Printf("настройка %s не применена: %v", SetDNSServers, err)
+			}
+		}
+	}
+	if v, _, _ := st.Setting(SetStatsApps); v == "1" {
+		cfg.TUN.FindProcess = true // имя процесса нужно для статистики по программам
 	}
 	if cfg.TUN.Enabled && cfg.TUN.UserRules == nil {
 		rs, err := loadRouteRules(st)
@@ -216,6 +257,9 @@ func New(cfg Config) (*Core, error) {
 	if err != nil {
 		st.Close()
 		return nil, fmt.Errorf("движок: %w", err)
+	}
+	if cfg.QUICOpener != "" && cfg.QUICOpener != engine.OpenerOff && !eng.OpenerActive() {
+		log.Printf("QUIC Opener (%s) не применён: движок собран без патча lx 0013 (Guard.RegisterNode)", cfg.QUICOpener)
 	}
 	c := &Core{
 		cfg: cfg, st: st, eng: eng, bus: newBus(st), nodeSrv: nodeSrv,
@@ -365,6 +409,7 @@ func (c *Core) Close() error {
 	stage("фоновые задания")
 	enter("трафик и DNS системы")
 	c.flushTraffic()
+	c.flushAppTraffic()
 	c.revertSystemDNS()
 	stage("трафик и DNS системы")
 	c.bus.Publish(store.Event{Kind: EvStopped, Initiator: "auto"})
@@ -432,6 +477,7 @@ func (c *Core) ensureRegistered(id string) (string, error) {
 		return "", err
 	}
 	c.reg[id] = tag
+	c.noteRegSig(id, rec)
 	return tag, nil
 }
 
@@ -466,6 +512,7 @@ func (c *Core) gc() {
 			continue
 		}
 		delete(c.reg, id)
+		delete(c.regSig, id)
 	}
 }
 

@@ -7,7 +7,8 @@
 //	otasign check  ФАЙЛ                                     проверить список источников так же строго, как клиент (подпись не нужна)
 //	otasign release -version N -app 0.4.0 -asset ПЛАТФОРМА=ФАЙЛ@URL [-asset …] [-mirror ПЛАТФОРМА=URL] [-notes ТЕКСТ|@ФАЙЛ] [-o releases.json]
 //	                                                        собрать манифест релизов: SHA-256 и размер берутся из ФАЙЛА, адрес — URL, где его
-//	                                                        опубликуют; платформы: android-arm64, linux-amd64, windows-amd64; подписать — sign
+//	                                                        опубликуют; платформы: android-arm64, linux-amd64, windows-amd64 (android-tv-arm64 — только
+//	                                                        с -tv и в отдельный файл releases-tv.json, см. docs/OTA-RELEASES.md); подписать — sign
 //	otasign build  -version N [-from sources.txt] [-defaults] [-retired a,b] [-out sources.json]
 //	                                                        собрать список источников из файла «имя|url|приоритет» (и вшитых источников
 //	                                                        по умолчанию), проверить так же строго, как клиент; подписать — командой sign
@@ -45,7 +46,10 @@ func defaultKeyFile(releases bool) string {
 func defaultKey() string { return defaultKeyFile(false) }
 
 // isReleases: файл — манифест релизов (по имени: releases.json), он подписывается и проверяется ключом релизов.
-func isReleases(path string) bool { return filepath.Base(path) == ota.ReleasesFile }
+func isReleases(path string) bool {
+	b := filepath.Base(path)
+	return b == ota.ReleasesFile || b == ota.ReleasesTVFile
+}
 
 func load(path string) (ed25519.PrivateKey, error) {
 	b, err := os.ReadFile(path)
@@ -77,6 +81,7 @@ func main() {
 	app := fs.String("app", "", "версия приложения 1.2.3 (release)")
 	loopback := fs.Bool("loopback", false, "release: допустить http-адреса на этот же компьютер (только для проверки обновления с локального сервера через настройку update.url; публиковать такой манифест нельзя)")
 	notes := fs.String("notes", "", "описание релиза: текст или @файл (release)")
+	tv := fs.Bool("tv", false, "release: манифест ТВ-сборки (файл releases-tv.json): только android-tv-* ; без флага такие ключи отвергаются, в releases.json им не место (прежние клиенты отвергли бы весь документ)")
 	var assets, mirrors multi
 	fs.Var(&assets, "asset", "ПЛАТФОРМА=ФАЙЛ@URL (release; можно несколько)")
 	fs.Var(&mirrors, "mirror", "ПЛАТФОРМА=URL запасного адреса (release)")
@@ -137,6 +142,12 @@ func main() {
 		fatal(ota.VerifyAny(pks, doc, sig))
 		fmt.Println("подпись верна")
 	case "release":
+		if *tv && filepath.Base(*outFile) != ota.ReleasesTVFile {
+			fatal(fmt.Errorf("с -tv файл назначения должен называться %s (по имени выбирается ключ подписи), а не %s", ota.ReleasesTVFile, *outFile))
+		}
+		if !*tv && filepath.Base(*outFile) == ota.ReleasesTVFile {
+			fatal(fmt.Errorf("файл %s — ТВ-манифест: нужен флаг -tv", ota.ReleasesTVFile))
+		}
 		doc := ota.ReleasesDoc{Version: *version, Created: time.Now().UTC().Format(time.RFC3339), Release: ota.Release{App: *app, Assets: map[string]ota.Asset{}}}
 		if strings.HasPrefix(*notes, "@") {
 			b, err := os.ReadFile((*notes)[1:])
@@ -150,6 +161,19 @@ func main() {
 			file, link, ok2 := strings.Cut(rest, "@")
 			if !ok || !ok2 || plat == "" || file == "" || link == "" {
 				fatal(fmt.Errorf("-asset %q: нужен вид ПЛАТФОРМА=ФАЙЛ@URL", a))
+			}
+			known := false
+			for _, p := range ota.Platforms {
+				known = known || p == plat
+			}
+			if !known {
+				fatal(fmt.Errorf("-asset %q: неизвестная платформа %q", a, plat))
+			}
+			if ota.IsTVPlatform(plat) != *tv {
+				if *tv {
+					fatal(fmt.Errorf("-asset %q: с -tv допустимы только платформы android-tv-*", a))
+				}
+				fatal(fmt.Errorf("-asset %q: платформы android-tv-* только с -tv и в отдельный releases-tv.json (в releases.json прежние клиенты отвергли бы весь документ)", a))
 			}
 			f, err := os.Open(file)
 			fatal(err)
@@ -181,7 +205,7 @@ func main() {
 		}
 		b, err := os.ReadFile(fs.Arg(0))
 		fatal(err)
-		if filepath.Base(fs.Arg(0)) == ota.ReleasesFile { // манифест релизов проверяется своим разбором
+		if isReleases(fs.Arg(0)) { // манифест релизов проверяется своим разбором
 			r, err := ota.ParseReleases(b)
 			fatal(err)
 			fmt.Printf("манифест корректен: публикация %d, приложение %s, платформ %d\n", r.Version, r.Release.App, len(r.Release.Assets))

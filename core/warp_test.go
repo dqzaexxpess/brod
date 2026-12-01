@@ -520,3 +520,25 @@ func TestViaWarpCachedInMemory(t *testing.T) {
 		t.Fatal("после SetSetting кэш сброшен, цепочка выключена")
 	}
 }
+
+// Экспорт профиля AmneziaWG из аккаунта WARP: с аккаунтом выдаётся wg-quick, без аккаунта и с плохими параметрами ErrInvalid.
+func TestWarpProfileConf(t *testing.T) {
+	c := warpCore(t, newTCheck(), nil)
+	conf, err := c.WarpProfileConf(warp.ConfOptions{Mask: "dns"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(conf, "PrivateKey = "+fakeWarp().PrivateKey) || !strings.Contains(conf, "Endpoint = 162.159.192.1:4500") || !strings.Contains(conf, "I1 = <b 0x") {
+		t.Fatalf("профиль:\n%s", conf)
+	}
+	if q, err := c.WarpProfileConf(warp.ConfOptions{Mask: "quic"}); err != nil || !strings.Contains(q, "I1 = <b 0x") {
+		t.Fatalf("quic: %v\n%s", err, q)
+	}
+	if _, err := c.WarpProfileConf(warp.ConfOptions{Mask: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("неизвестная маска: %v", err)
+	}
+	no := targetCore(t, newTCheck(), nil)
+	if _, err := no.WarpProfileConf(warp.ConfOptions{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("без аккаунта: %v", err)
+	}
+}

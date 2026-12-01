@@ -1,6 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'home_page.dart';
+import 'no_service_dialog.dart';
 import 'link_import.dart';
 import 'extras.dart';
 import 'model.dart';
@@ -9,7 +13,10 @@ import 'prefs.dart';
 import 'proxies_page.dart';
 import 'nodes_page.dart';
 import 'settings_page.dart';
+import 'tv_focus.dart';
+import 'tv_mode.dart';
 import 'welcome_page.dart';
+import 'whats_new.dart';
 import 'widgets.dart';
 
 class VpnApp extends StatelessWidget {
@@ -32,7 +39,7 @@ class VpnApp extends StatelessWidget {
       if (b == Brightness.dark && p.amoled) {
         cs = cs.copyWith(surface: Colors.black, surfaceContainerLowest: Colors.black, surfaceContainerLow: const Color(0xFF0A0A0A), surfaceContainer: const Color(0xFF111111), surfaceContainerHigh: const Color(0xFF181818), surfaceContainerHighest: const Color(0xFF202020));
       }
-      return ThemeData(
+      final t = ThemeData(
         useMaterial3: true,
         fontFamily: 'Roboto', // свой шрифт из ассетов: одинаковый вид на всех платформах
         fontFamilyFallback: const ['NotoFlags'], // флаги стран: на Windows системный шрифт эмодзи их не рисует
@@ -41,15 +48,21 @@ class VpnApp extends StatelessWidget {
         cardTheme: CardThemeData(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16))),
         inputDecorationTheme: InputDecorationTheme(border: OutlineInputBorder(borderRadius: BorderRadius.circular(12))),
       );
+      return TvMode.enabled ? applyTvTheme(t) : t;
     }
 
     return MaterialApp(
       title: 'Brod',
       debugShowCheckedModeBanner: false,
+      // интерфейс пока только русский (английский язык — отдельный этап): все стандартные подписи Flutter, включая меню выделения текста, по-русски
+      locale: const Locale('ru'),
+      supportedLocales: const [Locale('ru')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: theme(Brightness.light),
       darkTheme: theme(Brightness.dark),
       // размер текста: системный множитель умножается на выбранный в настройках, итог ограничен (при двойном увеличении интерфейс не ломается)
-      builder: (context, child) => MediaQuery(data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear((MediaQuery.textScalerOf(context).scale(1.0) * p.textScale).clamp(0.8, 2.0))), child: child!),
+      navigatorObservers: TvMode.enabled ? [TvFocus.observer] : const [],
+      builder: (context, child) => MediaQuery(data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear((MediaQuery.textScalerOf(context).scale(1.0) * p.textScale * (TvMode.enabled ? 1.15 : 1.0)).clamp(0.8, 2.0))), child: tvWrap(child!)),
       themeMode: switch (p.themeMode) { 'light' => ThemeMode.light, 'dark' => ThemeMode.dark, _ => ThemeMode.system },
       home: Shell(model: model, prefs: prefs, onQuit: onQuit),
     );
@@ -75,6 +88,7 @@ class _ShellState extends State<Shell> {
   void initState() {
     super.initState();
     widget.model.addListener(_onModel);
+    if (Platform.isWindows) widget.model.confirmNoService ??= () => showNoServiceDialog(context);
   }
 
   @override
@@ -87,10 +101,23 @@ class _ShellState extends State<Shell> {
   /// оно не повторяется при переходе на другую страницу.
   void _onModel() {
     _offerImport();
+    _whatsNew();
     final t = widget.model.takeToast();
     if (t == null) return;
     Future.microtask(() {
       if (mounted) showToast(context, t.$1, error: t.$2);
+    });
+  }
+
+  bool _whatsNewStarted = false;
+
+  /// После обновления приложения (версия новее, чем при прошлом запуске) один раз показывает «Что нового».
+  void _whatsNew() {
+    final pf = widget.prefs;
+    if (_whatsNewStarted || pf == null || widget.model.phase != Phase.ready) return;
+    _whatsNewStarted = true;
+    checkWhatsNew(widget.model, pf).then((w) {
+      if (w != null && mounted) showWhatsNewDialog(context, w);
     });
   }
 
@@ -117,7 +144,7 @@ class _ShellState extends State<Shell> {
               : 'Ссылка на сервер: ${nodeLinkSummary(link)}.\nОн появится в «Моих серверах».'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Нет')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Добавить')),
+            FilledButton(autofocus: TvMode.enabled, onPressed: () => Navigator.pop(ctx, true), child: const Text('Добавить')),
           ],
         ),
       );
@@ -149,41 +176,52 @@ class _ShellState extends State<Shell> {
             _ => HomePage(model: m, onPickNode: () => setState(() => _tab = 1)),
           },
         );
-        const dests = [
+        const allDests = [
           (Icons.shield_outlined, Icons.shield, 'Главная'),
           (Icons.dns_outlined, Icons.dns, 'Узлы'),
           (Icons.send_outlined, Icons.send, 'Прокси'),
           (Icons.insights_outlined, Icons.insights, 'Монитор'),
           (Icons.settings_outlined, Icons.settings, 'Настройки'),
         ];
+        // на ТВ вкладка «Прокси» (прокси для Telegram) не нужна: _tab остаётся номером страницы, а в панели вкладок пункты идут по списку ids
+        final ids = [for (var i = 0; i < allDests.length; i++) if (!(TvMode.enabled && i == 2)) i];
+        final dests = [for (final i in ids) allDests[i]];
+        final sel = ids.contains(_tab) ? ids.indexOf(_tab) : 0;
+        void select(int i) => setState(() => _tab = ids[i]);
         return LayoutBuilder(builder: (context, c) {
           final wide = c.maxWidth >= 820;
-          return Scaffold(
+          return PopScope(
+            // кнопка «Назад» на пульте: из любой вкладки сначала на «Главную», и только оттуда выход из приложения
+            canPop: _tab == 0 || !TvMode.enabled,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) setState(() => _tab = 0);
+            },
+            child: Scaffold(
             body: StateGlow(
               model: m,
               child: SafeArea(
                 child: wide
                     ? Row(children: [
-                        NavigationRail(
-                          selectedIndex: _tab,
-                          onDestinationSelected: (i) => setState(() => _tab = i),
+                        FocusTraversalGroup(child: NavigationRail(
+                          selectedIndex: sel,
+                          onDestinationSelected: select,
                           labelType: NavigationRailLabelType.all,
                           destinations: [for (final d in dests) NavigationRailDestination(icon: Icon(d.$1), selectedIcon: Icon(d.$2), label: Text(d.$3))],
-                        ),
+                        )),
                         const VerticalDivider(width: 1),
-                        Expanded(child: pages),
+                        Expanded(child: FocusTraversalGroup(policy: ReadingOrderTraversalPolicy(), child: pages)),
                       ])
-                    : pages,
+                    : FocusTraversalGroup(policy: ReadingOrderTraversalPolicy(), child: pages),
               ),
             ),
             bottomNavigationBar: wide
                 ? null
                 : _FloatingNavBar(
-                    selectedIndex: _tab,
-                    onSelected: (i) => setState(() => _tab = i),
+                    selectedIndex: sel,
+                    onSelected: select,
                     destinations: [for (final d in dests) NavigationDestination(icon: Icon(d.$1), selectedIcon: Icon(d.$2), label: d.$3)],
                   ),
-          );
+          ));
         });
       },
     );

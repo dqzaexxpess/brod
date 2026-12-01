@@ -38,7 +38,6 @@ func TestParseReleases(t *testing.T) {
 		"версия с суффиксом": func(d *ReleasesDoc) { d.Release.App = "0.4.0-beta" },
 		"длинное описание":   func(d *ReleasesDoc) { d.Release.Notes = strings.Repeat("я", MaxNotes+1) },
 		"нет файлов":         func(d *ReleasesDoc) { d.Release.Assets = nil },
-		"чужая платформа":    func(d *ReleasesDoc) { d.Release.Assets["macos-arm64"] = d.Release.Assets["linux-amd64"] },
 		"http вместо https": func(d *ReleasesDoc) {
 			a := d.Release.Assets["linux-amd64"]
 			a.URL = "http://example.org/x"
@@ -162,5 +161,32 @@ func TestReleasesKeyIsSeparate(t *testing.T) {
 	}
 	if bytes.Equal(rk, sk) {
 		t.Fatal("ключ релизов не должен совпадать с ключом списка источников")
+	}
+}
+
+// Незнакомая платформа пропускается (задел на будущее), но документ только из незнакомых платформ отвергается. Прежние клиенты (до
+// android-tv-*) отвергали документ целиком: поэтому ТВ-файл выпускается отдельным releases-tv.json, а не в releases.json.
+func TestParseReleasesUnknownPlatformSkipped(t *testing.T) {
+	d, err := ParseReleases(relDoc(func(d *ReleasesDoc) { d.Release.Assets["macos-arm64"] = d.Release.Assets["linux-amd64"] }))
+	if err != nil || len(d.Release.Assets) != 2 {
+		t.Fatalf("%v %+v", err, d)
+	}
+	if _, has := d.Release.Assets["macos-arm64"]; has {
+		t.Fatal("незнакомая платформа осталась в документе")
+	}
+	if _, err := ParseReleases(relDoc(func(d *ReleasesDoc) {
+		d.Release.Assets = map[string]Asset{"macos-arm64": d.Release.Assets["linux-amd64"]}
+	})); err == nil {
+		t.Fatal("документ без известных платформ принят")
+	}
+}
+
+func TestTVPlatform(t *testing.T) {
+	if !IsTVPlatform("android-tv-arm64") || IsTVPlatform("android-arm64") || IsTVPlatform("linux-amd64") || IsTVPlatform("") {
+		t.Fatal("IsTVPlatform")
+	}
+	d, err := ParseReleases(relDoc(func(d *ReleasesDoc) { d.Release.Assets["android-tv-arm64"] = d.Release.Assets["android-arm64"] }))
+	if err != nil || len(d.Release.Assets) != 3 {
+		t.Fatalf("ключ android-tv-arm64 должен приниматься: %v", err)
 	}
 }

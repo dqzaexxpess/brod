@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"time"
 
@@ -46,6 +47,19 @@ func loadSeeds(stateDir string) []aggregator.Source {
 	return seeds
 }
 
+// updatePlatform — ключ платформы обновлений: "" оставляет выбор ядру (android-arm64 для телефона).
+func updatePlatform(tv bool, arch string) string {
+	if !tv {
+		return ""
+	}
+	if arch == "arm64" {
+		return "android-tv-arm64"
+	}
+	return "android-tv-" + arch // ключа в манифесте нет: обновление не предлагается, телефонный файл не подсовывается
+}
+
+func tvPlatform() string { return updatePlatform(tvBuild.Load(), runtime.GOARCH) }
+
 // supervisorConfig — конфиг супервизора ядра Android. startOn: Start — false, StartVPN — true (VPN включён с первого создания ядра).
 func supervisorConfig(stateDir string, startOn bool, seeds []aggregator.Source, snd *sender) supervisor.Config {
 	return supervisor.Config{
@@ -58,6 +72,8 @@ func supervisorConfig(stateDir string, startOn bool, seeds []aggregator.Source, 
 			Metered:     metered.Load,
 			SeedSources: seeds,
 			NoNetlink:   true,
+			// ТВ-сборка: отдельный ключ платформы (android-tv-arm64); на ТВ не-arm64 ключ пуст и обновление не предлагается вовсе
+			UpdatePlatform: tvPlatform(),
 			// IP вместо engage.cloudflareclient.com: при включённом TUN DNS-запрос эндпоинта WARP не проходил (таймауты, остановка ядра ~20 с)
 			WarpEndpoint: "162.159.192.1",
 			// пропавшие из источников узлы хранятся 7 суток, а не 14 (база телефона 330 МБ: треть узлов уже пропавшие); избранные и закреплённые не удаляются

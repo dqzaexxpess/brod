@@ -4,13 +4,14 @@ import (
 	"brod/nodeopts"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"brod/store"
 )
 
 // Резервная копия настроек: правила маршрутизации, настройки демона, собственные серверы (с параметрами подключения — это секреты:
-// файл копии нужно хранить так же аккуратно, как ссылки серверов) и названия узлов. Узлы из подписок не сохраняются — они вернутся обновлением.
+// файл копии нужно хранить так же аккуратно, как ссылки серверов; то же с аккаунтом WARP: в копии его приватные ключи) и названия узлов. Узлы из подписок не сохраняются — они вернутся обновлением.
 
 // BackupVersion — версия формата копии.
 const BackupVersion = 1
@@ -40,7 +41,12 @@ type Backup struct {
 	Profiles      []BackupProfile   `json:"profiles,omitempty"`
 	Own           []BackupNode      `json:"own,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
-	Sources       []BackupSource    `json:"sources,omitempty"` // добавленные пользователем подписки (адрес может содержать токен — секрет)
+	// Привязки профилей к источникам: источник → название профиля (id профилей при восстановлении выдаются заново). Старые копии без поля.
+	ProfileBindings map[string]string `json:"profile_bindings,omitempty"`
+	Sources         []BackupSource    `json:"sources,omitempty"` // добавленные пользователем подписки (адрес может содержать токен — секрет)
+	// Аккаунт WARP целиком (файл warp-account.json: ключи WireGuard и MASQUE, токен устройства — секреты, как и собственные серверы).
+	// Старые копии без поля. Восстанавливается только если WARP на этом устройстве ещё не настроен.
+	WarpAccount json.RawMessage `json:"warp_account,omitempty"`
 }
 
 // BackupSource — пользовательский источник в копии.
@@ -50,6 +56,10 @@ type BackupSource struct {
 	Mirror   string `json:"mirror,omitempty"`
 	Priority int    `json:"priority"`
 	Enabled  bool   `json:"enabled"`
+	// Свой User-Agent и отправка HWID (старые копии без полей: стандартный User-Agent, HWID выключен). Сам HWID в копию не входит:
+	// он вычисляется из соли установки, у восстановленной на другом устройстве копии свой.
+	UserAgent string `json:"user_agent,omitempty"`
+	HWID      bool   `json:"hwid,omitempty"`
 }
 
 // BackupReport — итог восстановления.
@@ -59,6 +69,7 @@ type BackupReport struct {
 	Own      int
 	Labels   int
 	Sources  int
+	Warp     bool     // аккаунт WARP восстановлен из копии
 	Skipped  []string // что не удалось применить и почему
 }
 
@@ -74,16 +85,24 @@ func (c *Core) ExportBackup() (Backup, error) {
 			b.Settings[k] = v
 		}
 	}
+	if raw, err := os.ReadFile(c.cfg.WarpAccountFile); err == nil && json.Valid(raw) {
+		b.WarpAccount = json.RawMessage(raw)
+	} else if c.cfg.WarpAccount != nil {
+		b.WarpAccount, _ = json.Marshal(c.cfg.WarpAccount)
+	}
 	if b.Rules, err = c.RouteRules(); err != nil {
 		return b, err
 	}
 	if b.ActiveProfile, b.Profiles, err = c.backupProfiles(); err != nil {
 		return b, err
 	}
+	if b.ProfileBindings, err = c.backupBindings(); err != nil {
+		return b, err
+	}
 	if recs, err := c.st.Sources(); err == nil {
 		for _, r := range recs {
 			if r.UserAdded {
-				b.Sources = append(b.Sources, BackupSource{Name: r.ID, URL: r.URL, Mirror: r.Mirror, Priority: r.Priority, Enabled: r.Enabled})
+				b.Sources = append(b.Sources, BackupSource{Name: r.ID, URL: r.URL, Mirror: r.Mirror, Priority: r.Priority, Enabled: r.Enabled, UserAgent: r.UserAgent, HWID: r.HWID})
 			}
 		}
 	}
@@ -121,6 +140,17 @@ func (c *Core) ImportBackup(b Backup, initiator string) (BackupReport, error) {
 	if b.Version < 1 || b.Version > BackupVersion {
 		return rep, fmt.Errorf("%w: версия копии %d не поддерживается (нужна 1–%d)", ErrInvalid, b.Version, BackupVersion)
 	}
+	// аккаунт раньше настроек: warp.transport проверяет, что данные выбранного транспорта в аккаунте есть
+	if len(b.WarpAccount) > 0 {
+		// файл мог быть записан этим же восстановлением или регистрацией, а warpOn поднимется только после перезапуска ядра
+		if cur, _ := readWarpAccountFile(c.cfg.WarpAccountFile); c.warpOn || cur != nil || c.cfg.WarpAccount != nil {
+			rep.Skipped = append(rep.Skipped, "аккаунт WARP: на этом устройстве уже настроен, не заменён")
+		} else if err := c.ImportWarp(b.WarpAccount, false); err != nil {
+			rep.Skipped = append(rep.Skipped, "аккаунт WARP: "+err.Error())
+		} else {
+			rep.Warp = true
+		}
+	}
 	for k, v := range b.Settings {
 		if err := c.SetSetting(k, v, initiator); err != nil {
 			rep.Skipped = append(rep.Skipped, "настройка "+k+": "+err.Error())
@@ -150,7 +180,19 @@ func (c *Core) ImportBackup(b Backup, initiator string) (BackupReport, error) {
 		if !s.Enabled {
 			_ = c.SetSourceEnabled(s.Name, false, initiator)
 		}
+		if s.UserAgent != "" || s.HWID {
+			if err := c.SetSourceOptions(s.Name, s.UserAgent, s.HWID, initiator); err != nil {
+				rep.Skipped = append(rep.Skipped, "источник "+s.Name+": User-Agent/HWID: "+err.Error())
+			}
+		}
 		rep.Sources++
+	}
+	if len(b.ProfileBindings) > 0 || b.ActiveProfile != "" || len(b.Profiles) > 0 { // профили заменены: старые привязки указывают в пустоту
+		skipped, err := c.restoreBindings(b.ProfileBindings)
+		rep.Skipped = append(rep.Skipped, skipped...)
+		if err != nil {
+			rep.Skipped = append(rep.Skipped, "привязки профилей: "+err.Error())
+		}
 	}
 	now := c.cfg.Now()
 	for _, n := range b.Own {

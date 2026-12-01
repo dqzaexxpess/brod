@@ -1,0 +1,53 @@
+diff --git a/common/lxsniffguard/dynamic_brod.go b/common/lxsniffguard/dynamic_brod.go
+new file mode 100644
+index 0000000..e45b8b9
+--- /dev/null
++++ b/common/lxsniffguard/dynamic_brod.go
+@@ -0,0 +1,34 @@
++package lxsniffguard
++
++// Brod patch: a node that is created after the box started (the host adds and
++// removes outbounds at run time and builds throw-away probe outbounds) is not
++// in the config the guard was built from. The host registers it here, before
++// the outbound is created, so that the creation seam finds it by tag
++// (Guard.Node). The guard must exist, i.e. lx.sniff_guard must be in the
++// config at start. A nil *Guard is the feature off: every call is a no-op.
++
++// RegisterNode makes the node tagged tag covered by the guard with info. A
++// second call with the same tag replaces the info and keeps the node's state.
++func (g *Guard) RegisterNode(tag string, info NodeInfo) {
++	if g == nil || tag == "" {
++		return
++	}
++	g.access.Lock()
++	defer g.access.Unlock()
++	if node, loaded := g.nodes[tag]; loaded {
++		node.info = info
++		return
++	}
++	g.nodes[tag] = &Node{guard: g, tag: tag, info: info}
++}
++
++// UnregisterNode drops the node tagged tag. An outbound already built keeps
++// its handle and stays covered until it is closed.
++func (g *Guard) UnregisterNode(tag string) {
++	if g == nil {
++		return
++	}
++	g.access.Lock()
++	defer g.access.Unlock()
++	delete(g.nodes, tag)
++}
+diff --git a/common/lxsniffguard/guard.go b/common/lxsniffguard/guard.go
+index 173f201..c7023a6 100644
+--- a/common/lxsniffguard/guard.go
++++ b/common/lxsniffguard/guard.go
+@@ -205,6 +205,8 @@ func (g *Guard) Node(tag string) *Node {
+ 	if g == nil {
+ 		return nil
+ 	}
++	g.access.Lock()
++	defer g.access.Unlock()
+ 	return g.nodes[tag]
+ }
+ 

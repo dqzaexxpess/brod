@@ -7,9 +7,11 @@ import 'package:flutter/services.dart';
 
 import 'android_bridge.dart';
 import 'api.dart';
+import 'conf_import.dart';
 import 'conn_rule.dart';
 import 'daemon.dart';
 import 'daemon_errors.dart';
+import 'format.dart';
 import 'opener.dart';
 import 'platform_paths.dart';
 import 'link_import.dart';
@@ -48,6 +50,10 @@ class AppModel extends ChangeNotifier {
   final DaemonRunner runner;
   /// Перед включением VPN (Android: запрос разрешения у системы). Исключение ApiException с текстом отменяет включение.
   Future<void> Function()? beforeVpnOn;
+  /// Демон на Windows запущен не службой: спросить пользователя, подключаться ли всё равно (false — не подключаться).
+  /// Задаёт оболочка окна; без неё (тесты, Android) вопроса нет.
+  Future<bool> Function()? confirmNoService;
+  bool _noServiceAccepted = false; // «Подключить всё равно» нажато: до перезапуска приложения не переспрашиваем
   final LinkOpener opener; // открытие tg://-ссылок системным обработчиком (в тестах подменяется)
   final Duration pollEvery;
   /// Опрос ядра, пока приложение не на экране (Android: экран погашен или приложение свёрнуто): реже, чтобы не будить процессор впустую.
@@ -92,6 +98,7 @@ class AppModel extends ChangeNotifier {
   bool youtubeOnly = false;
   String search = '';
   String? countryFilter; // ISO-код выбранной страны
+  String? sourceFilter; // имя своей подписки (источник, добавленный пользователем): показывать узлы только из неё; null — все
   NodeSort sort = NodeSort.best;
   // выбор узлов для пакетного замера
   bool selecting = false;
@@ -205,6 +212,10 @@ class AppModel extends ChangeNotifier {
       changed = v != vpn || st != status;
       vpn = v;
       status = st;
+      if (serviceStopped) {
+        serviceStopped = false;
+        changed = true;
+      }
       if (phase != Phase.ready) {
         phase = Phase.ready;
         fatal = null;
@@ -215,7 +226,7 @@ class AppModel extends ChangeNotifier {
         phase = Phase.failed;
         fatal = daemonDownText(e, logTail: runner.logTail());
         changed = true;
-        if (daemonNotRunning(e)) unawaited(_restartDaemon());
+        if (daemonNotRunning(e) && !serviceStopped) unawaited(_restartDaemon());
       }
     } finally {
       _polling = false;
@@ -227,12 +238,29 @@ class AppModel extends ChangeNotifier {
   DateTime _lastRestart = DateTime.fromMillisecondsSinceEpoch(0);
   bool _restarting = false;
 
+  /// Служба остановлена вручную (штатный выход): приложение её не поднимает само, на главной предлагается кнопка «Запустить службу».
+  bool serviceStopped = false;
+
+  /// Кнопка «Запустить службу»: явное действие пользователя, дальше обычный запуск.
+  Future<void> startStoppedService() async {
+    serviceStopped = false;
+    _notify();
+    await runner.restartService();
+    await start();
+  }
+
   /// Демон умер (падение, отключение питания) — на Windows его поднимает задача планировщика; пробуем не чаще раза в 20 с.
   Future<void> _restartDaemon() async {
     if (_restarting || _disposed || DateTime.now().difference(_lastRestart) < const Duration(seconds: 20)) return;
     _restarting = true;
     _lastRestart = DateTime.now();
     try {
+      if (await runner.serviceStoppedCleanly()) {
+        // администратор остановил службу сам (Stop-Service, «Службы»): поднимать её обратно через 8 с значило бы ломать его работу (например, копирование state.db)
+        serviceStopped = true;
+        _notify();
+        return;
+      }
       await runner.restartService(); // следующий опрос увидит демона и вернёт окно в рабочее состояние
     } finally {
       _restarting = false;
@@ -260,6 +288,10 @@ class AppModel extends ChangeNotifier {
     if (busy) {
       if (busyKind == 'on') cancelConnect();
       return;
+    }
+    if (on && status?.windowsService == false && !_noServiceAccepted && confirmNoService != null) {
+      if (!await confirmNoService!()) return;
+      _noServiceAccepted = true;
     }
     await _switch(on: on);
   }
@@ -599,6 +631,13 @@ class AppModel extends ChangeNotifier {
     _notify();
   }
 
+  /// Добавляет правила в начало списка (они приоритетнее остальных).
+  void addRulesFirst(List<RouteRuleDto> rs) {
+    rules = [...rs, ...rules];
+    rulesDirty = true;
+    _notify();
+  }
+
   void replaceRule(int i, RouteRuleDto r) {
     rules = [...rules]..[i] = r;
     rulesDirty = true;
@@ -657,6 +696,7 @@ class AppModel extends ChangeNotifier {
     _notify();
     // настройки и источники запрашиваются одновременно, а настройки показываются сразу, не дожидаясь источников (они тяжелее)
     final src = api.sources();
+    final offs = _offersQuietly();
     var failed = false;
     try {
       settings = await api.settings();
@@ -672,6 +712,20 @@ class AppModel extends ChangeNotifier {
       if (!failed) _fail('Источники не загрузились: $e');
     } finally {
       _notify();
+    }
+    routeOffers = await offs;
+    try {
+      profiles = await api.routeProfiles(); // нужны диалогу привязки профиля к источнику
+    } catch (_) {}
+    _notify();
+  }
+
+  /// Предложения профилей от подписок; старый демон без маршрута (или ошибка) даёт пустой список, а не уведомление.
+  Future<List<RouteOfferDto>> _offersQuietly() async {
+    try {
+      return await api.routeOffers();
+    } catch (_) {
+      return const [];
     }
   }
 
@@ -696,8 +750,29 @@ class AppModel extends ChangeNotifier {
     await loadSettings();
   }
 
+  /// Профили маршрутизации, которые прислали подписки и которые ждут решения владельца.
+  List<RouteOfferDto> routeOffers = const [];
+  RouteOfferDto? offerFor(String source) {
+    for (final o in routeOffers) {
+      if (o.source == source) return o;
+    }
+    return null;
+  }
+
+  Future<void> setSourceRouteProfile(SourceDto s, String profileId) => _act(() => api.setSourceRouteProfile(s.name, profileId),
+      ok: profileId.isEmpty ? 'Профиль источника снят' : 'Профиль привяжется к узлам источника: включится при подключении таким узлом');
+
+  /// Принять предложение подписки: профиль создаётся, но не включается; bind привязывает его к источнику.
+  Future<void> acceptRouteOffer(RouteOfferDto o, {bool bind = false}) =>
+      _act(() async => await api.acceptRouteOffer(o.source, bind: bind), ok: bind ? 'Профиль добавлен и привязан к источнику, не включён' : 'Профиль добавлен, но не включён');
+  Future<void> dismissRouteOffer(RouteOfferDto o) => _act(() => api.dismissRouteOffer(o.source), ok: 'Предложение отклонено');
+
   Future<void> setSourceEnabled(SourceDto s, bool on) => _act(() => api.setSourceEnabled(s.name, on));
-  Future<void> addSource(String name, String url) => _act(() => api.addSource(name, url), ok: 'Источник добавлен');
+  Future<void> addSource(String name, String url, {String userAgent = '', bool hwid = false}) => _act(() async {
+        await api.addSource(name, url);
+        if (userAgent.isNotEmpty || hwid) await api.setSourceOptions(name, userAgent, hwid);
+      }, ok: 'Источник добавлен');
+  Future<void> setSourceOptions(SourceDto s, String userAgent, bool hwid) => _act(() => api.setSourceOptions(s.name, userAgent.trim(), hwid), ok: 'Параметры загрузки сохранены');
   Future<void> removeSource(SourceDto s) => _act(() => api.removeSource(s.name), ok: 'Источник удалён');
 
   /// Найденные автопоиском источники, сгруппированные по содержимому (зеркала вместе). Ошибка загрузки (старый демон без маршрута) скрывает
@@ -757,6 +832,18 @@ class AppModel extends ChangeNotifier {
   bool get killswitchOn => settings['killswitch.enabled'] != '0'; // по умолчанию включён
   bool get proxyLanOn => settings['proxy.lan'] == '1'; // раздача прокси в локальную сеть, по умолчанию выключена
   bool get fakeipOn => settings['dns.fakeip'] == '1'; // «Быстрый DNS» (эксперимент), по умолчанию выключен
+  /// QUIC Opener (пакет-приманка перед QUIC): off | auto | on, по умолчанию off.
+  String get quicOpener => const {'auto', 'on', 'auto_v2', 'on_v2'}.contains(settings['quic.opener']) ? settings['quic.opener']! : 'off';
+  /// Текущий вариант Opener в записи демона (режим[:cN][:lN][:tN]); по нему видно, применён ли лучший вариант замера.
+  String get quicVariant {
+    final mode = quicOpener;
+    if (mode == 'off') return 'off';
+    int n(String k) => int.tryParse(settings[k] ?? '') ?? 0;
+    final c = n('quic.opener_count'), l = n('quic.opener_len'), t = n('quic.opener_ttl');
+    return mode + (c > 0 ? ':c$c' : '') + (l > 0 && mode.endsWith('_v2') ? ':l$l' : '') + (t > 0 ? ':t$t' : '');
+  }
+
+  bool get avoidRu => settings['connect.avoid_ru'] != '0'; // не переключаться автоматически на узлы в России; по умолчанию включено
   String get degradeAction => settings['degrade.action'] ?? 'notify';
   String get notifyLevel => settings['notify.level'] ?? 'important';
 
@@ -805,6 +892,15 @@ class AppModel extends ChangeNotifier {
     return err;
   }
 
+  /// Проверка узлов после обновления подписок (настройка демона check.after_refresh): auto — после планового обновления (как было всегда),
+  /// all — и после ручного, off — не запускать. Пустое значение (старый демон) считается auto.
+  String get checkAfterRefresh {
+    final v = settings['check.after_refresh'];
+    return v == 'all' || v == 'off' ? v! : 'auto';
+  }
+
+  Future<void> setCheckAfterRefresh(String v) => _act(() => api.putSetting('check.after_refresh', v));
+
   bool get otaAuto => settings['ota.sources'] != '0'; // по умолчанию включено
   Future<void> setOtaAuto(bool on) => _act(() => api.putSetting('ota.sources', on ? '1' : '0'));
 
@@ -827,11 +923,20 @@ class AppModel extends ChangeNotifier {
 
   /// Идёт регистрация или загрузка аккаунта WARP (ядро при этом перезапускается).
   bool warpBusy = false;
+  String? warpError; // итог последней неудачной регистрации или загрузки аккаунта WARP: остаётся в окне WARP, пока не будет новой попытки
 
   /// Окно «Cloudflare WARP»: состояние, ход и итог подбора профиля под сеть.
   WarpStateDto? warpState;
   List<WarpScanResultDto>? warpScanResults;
   bool warpScanning = false;
+  bool warpPicking = false; // идёт «подобрать и поделиться»
+  bool warpProbing = false; // идёт проверка WireGuard/AmneziaWG
+  WarpMasqueProbeDto? warpProbe; // итог последней проверки WireGuard/AmneziaWG в этом сеансе
+  bool masqueProbing = false; // идёт проба MASQUE
+  bool masquePicking = false; // идёт подбор MASQUE (до минуты)
+  bool masqueSwitching = false; // идёт смена транспорта (ядро пересоздаётся)
+  WarpMasqueProbeDto? masqueProbe; // итог последней пробы в этом сеансе (раньше пробы ядра в состоянии нет)
+  WarpMasquePickDto? masquePick; // итог последнего подбора в этом сеансе
 
   // ---- диагностический отчёт ----
 
@@ -929,20 +1034,84 @@ class AppModel extends ChangeNotifier {
     await loadWarp();
   }
 
-  Future<void> applyWarpParams(Map<String, String> params) async {
+  /// «Подобрать и поделиться»: профили, которые пропускает сеть этого компьютера, и .conf лучшего для другого клиента (Throne, AmneziaVPN).
+  /// Сам Brod не меняется. null при ошибке (текст в toast).
+  Future<WarpPickDto?> pickWarp() async {
+    if (warpPicking) return null;
+    warpPicking = true;
     toast = null;
+    _notify();
+    WarpPickDto? res;
+    try {
+      res = await api.warpPick();
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    warpPicking = false;
+    _notify();
+    return res;
+  }
+
+  /// Сохранить .conf профиля WARP: Android — системное окно сохранения, иначе в файл с правами только владельца (в профиле приватный ключ).
+  Future<String?> saveWarpConf(String conf, {String? path}) async {
+    try {
+      if (path == null) {
+        final at = await AndroidCore.saveFile('brod-warp.conf', conf);
+        if (at != null) toast = 'Профиль сохранён';
+        _notify();
+        return at;
+      }
+      await writePrivateFile(path, conf);
+      toast = 'Профиль сохранён: $path';
+      _notify();
+      return path;
+    } catch (e) {
+      _fail('Не удалось сохранить профиль: $e');
+      _notify();
+      return null;
+    }
+  }
+
+  /// Идёт применение параметров WARP (запрос уже ушёл демону, VPN может перезапускаться): кнопки на это время неактивны, иначе двойное
+  /// «Применить» или быстрая серия смен маскировки слала параллельные запросы и перезапускала VPN по нескольку раз.
+  bool warpApplying = false;
+
+  Future<T> _whileApplying<T>(Future<T> Function() f) async {
+    warpApplying = true;
+    _notify();
+    try {
+      return await f();
+    } finally {
+      warpApplying = false;
+      _notify();
+    }
+  }
+
+  /// Применяет параметры WARP; true — демон принял (поля формы после этого можно перечитать с сервера).
+  Future<bool> applyWarpParams(Map<String, String> params) => _whileApplying(() => _applyWarpParams(params));
+
+  Future<bool> _applyWarpParams(Map<String, String> params) async {
+    toast = null;
+    warpProbe = null; // итог проверки относился к прежнему режиму
+    var ok = false;
     try {
       await api.warpParams(params);
       toast = 'Параметры WARP применены';
+      ok = true;
     } on ApiException catch (e) {
       _fail(e.message);
     } catch (e) {
       _fail('$e');
     }
     await loadWarp();
+    return ok;
   }
 
-  Future<void> resetWarp() async {
+  Future<void> resetWarp() => _whileApplying(_resetWarp);
+
+  Future<void> _resetWarp() async {
     toast = null;
     try {
       await api.warpReset();
@@ -960,24 +1129,192 @@ class AppModel extends ChangeNotifier {
     await loadWarp();
   }
 
-  Future<void> warpRegister({bool replace = false}) => _warpChange(() => api.warpRegister(replace: replace));
+  /// Переключатель транспорта WARP: wireguard | masque. Аккаунт не меняется, ядро пересоздаётся (демон перезапускает его сам).
+  Future<void> setWarpTransport(String transport) async {
+    if (masqueSwitching) return;
+    warpProbe = null;
+    masqueProbe = null; // итоги проверок относились к прежнему режиму
+    masqueSwitching = true;
+    toast = null;
+    _notify();
+    try {
+      await api.putSetting('warp.transport', transport);
+      toast = transport == 'masque' ? 'WARP работает через MASQUE' : 'WARP работает через WireGuard';
+      await refresh();
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    masqueSwitching = false;
+    await loadWarp();
+  }
 
-  Future<void> warpImportFile(String path, {bool replace = false}) => _warpChange(() async {
-        final doc = jsonDecode(await File(path).readAsString());
-        if (doc is! Map<String, dynamic>) throw const FormatException('это не файл аккаунта WARP');
-        return api.warpImport(doc, replace: replace);
-      });
+  /// Заводит отдельное MASQUE-устройство (WireGuard-аккаунт остаётся). Транспорт не переключается.
+  Future<void> warpMasqueRegister({bool replace = false, String proxy = ''}) async {
+    await _warpChange(() => api.warpMasqueRegister(replace: replace, proxy: proxy.trim()));
+    await loadWarp();
+  }
+
+  /// Проверка текущего WireGuard/AmneziaWG; итог остаётся в warpProbe и в тосте.
+  Future<void> probeWarp() async {
+    if (warpProbing) return;
+    warpProbing = true;
+    toast = null;
+    _notify();
+    try {
+      final r = await api.warpProbe();
+      warpProbe = r;
+      toast = r.ok ? 'WARP работает: ${r.latencyMs} мс' : 'WARP не отвечает: ${r.cls.isEmpty ? 'ошибка' : r.cls}${r.detail.isEmpty ? '' : ' (${r.detail})'}';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    warpProbing = false;
+    await loadWarp();
+  }
+
+  /// Проверка MASQUE отдельным соединением; итог остаётся в masqueProbe и в тосте. Транспорт не меняется.
+  Future<void> probeWarpMasque() async {
+    if (masqueProbing) return;
+    masqueProbing = true;
+    toast = null;
+    _notify();
+    try {
+      final r = await api.warpMasqueProbe();
+      masqueProbe = r;
+      toast = r.ok ? 'MASQUE работает: ${r.latencyMs} мс' : 'MASQUE не отвечает: ${r.cls.isEmpty ? 'ошибка' : r.cls}${r.detail.isEmpty ? '' : ' (${r.detail})'}';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    masqueProbing = false;
+    await loadWarp();
+  }
+
+  /// Подбор эндпоинт × SNI × h3/h2 под сеть; лучшее сразу применяется (ядро пересоздаётся, если выбран MASQUE).
+  Future<void> pickWarpMasque() async {
+    if (masquePicking) return;
+    masquePicking = true;
+    masquePick = null;
+    toast = null;
+    _notify();
+    try {
+      final r = await api.warpMasquePick(apply: true);
+      masquePick = r;
+      final b = r.best;
+      toast = b == null ? 'Подбор MASQUE закончен: рабочих вариантов нет' : 'Подбор MASQUE закончен: ${b.vhttp} ${b.latencyMs} мс, рабочих ${r.workingCount} из ${r.candidates.length}';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    masquePicking = false;
+    await loadWarp();
+  }
+
+  Future<bool> applyWarpMasqueParams(Map<String, String> params) => _whileApplying(() => _applyWarpMasqueParams(params));
+
+  Future<bool> _applyWarpMasqueParams(Map<String, String> params) async {
+    toast = null;
+    var ok = false;
+    try {
+      await api.warpMasqueParams(params);
+      toast = 'Параметры MASQUE применены';
+      ok = true;
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    await loadWarp();
+    return ok;
+  }
+
+  /// Свои параметры AmneziaWG: непустые поля заменяют встроенную маскировку целиком; перезапускает VPN.
+  Future<bool> applyWarpAwg(Map<String, String> params) => _whileApplying(() => _applyWarpAwg(params));
+
+  Future<bool> _applyWarpAwg(Map<String, String> params) async {
+    toast = null;
+    warpProbe = null;
+    var ok = false;
+    try {
+      await api.warpAwg(params);
+      toast = 'Параметры AmneziaWG применены, VPN перезапущен';
+      ok = true;
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    await loadWarp();
+    return ok;
+  }
+
+  /// Убирает свои параметры AmneziaWG и возвращает встроенную маскировку.
+  Future<bool> clearWarpAwg() => _whileApplying(_clearWarpAwg);
+
+  Future<bool> _clearWarpAwg() async {
+    toast = null;
+    warpProbe = null;
+    var ok = false;
+    try {
+      await api.warpAwg(const {});
+      toast = 'Встроенная маскировка возвращена';
+      ok = true;
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('$e');
+    }
+    await loadWarp();
+    return ok;
+  }
+
+  Future<void> warpRegister({bool replace = false, String proxy = ''}) => _warpChange(() => api.warpRegister(replace: replace, proxy: proxy.trim()));
+
+  Future<void> warpImportFile(String path, {bool replace = false}) => _warpChange(() async => _warpImportDoc(await File(path).readAsString(), replace));
 
   Future<void> warpImportAndroid({bool replace = false}) => _warpChange(() async {
         final text = await AndroidCore.openFile();
         if (text == null) return ''; // выбор файла отменён
-        final doc = jsonDecode(text);
-        if (doc is! Map<String, dynamic>) throw const FormatException('это не файл аккаунта WARP');
-        return api.warpImport(doc, replace: replace);
+        return _warpImportDoc(text, replace);
       });
+
+  /// Вставленный текст (буфер обмена, поле диалога): JSON аккаунта или конфиг wg-quick.
+  Future<void> warpImportText(String text, {bool replace = false}) => _warpChange(() async => _warpImportDoc(text, replace));
+
+  /// JSON-объект уходит как аккаунт, всё остальное, кроме других JSON-значений, как текст конфига .conf (разбирает демон).
+  Future<String> _warpImportDoc(String text, bool replace) async {
+    final t = text.trim();
+    if (t.isEmpty) throw const FormatException('нечего загружать: пусто');
+    if (t.startsWith('{')) {
+      final Object? doc;
+      try {
+        doc = jsonDecode(t);
+      } on FormatException {
+        throw const FormatException('это не файл аккаунта WARP (JSON не читается)');
+      }
+      if (doc is! Map<String, dynamic>) throw const FormatException('это не файл аккаунта WARP');
+      return api.warpImport(doc, replace: replace);
+    }
+    if (t.startsWith('[')) {
+      // «[Interface]» — начало .conf, а не JSON-массив; настоящий массив (например, [1]) — не аккаунт
+      try {
+        jsonDecode(t);
+        throw const FormatException('это не файл аккаунта WARP');
+      } on FormatException catch (e) {
+        if (e.message == 'это не файл аккаунта WARP') rethrow;
+      }
+    }
+    return api.warpImportText(t, replace: replace);
+  }
 
   Future<void> _warpChange(Future<String> Function() f) async {
     warpBusy = true;
+    warpError = null;
     toast = null;
     _notify();
     try {
@@ -986,8 +1323,10 @@ class AppModel extends ChangeNotifier {
       await refresh(); // ядро пересоздано: статус и признак «WARP настроен» обновляются
     } on ApiException catch (e) {
       _fail(e.message);
+      warpError = e.message;
     } catch (e) {
       _fail('$e');
+      warpError = '$e';
     }
     warpBusy = false;
     _notify();
@@ -1110,6 +1449,21 @@ class AppModel extends ChangeNotifier {
     _notify();
   }
 
+  /// Свои подписки (источники, добавленные пользователем): отдельный фильтр списка узлов, чтобы они не терялись среди публичных.
+  static const ownSourceName = 'own';
+
+  List<SourceDto> get userSources => [for (final s in sources) if (s.userAdded) s];
+
+  /// Выбранная своя подписка; если её уже удалили, фильтр считается снятым.
+  /// Псевдоисточник «own» (свои серверы и цепочки, store.OwnSource) доступен всегда: подписок у человека может не быть вовсе.
+  String? get activeSourceFilter => sourceFilter == ownSourceName || userSources.any((s) => s.name == sourceFilter) ? sourceFilter : null;
+
+  void setSourceFilter(String? name) {
+    sourceFilter = name;
+    _notify();
+    loadNodes();
+  }
+
   // ---- лучший узел, диагностика, статистика, копия ----
 
   /// Подключиться к лучшему живому узлу (чистота, YouTube, скорость, пинг; свои серверы — с бонусом).
@@ -1146,6 +1500,201 @@ class AppModel extends ChangeNotifier {
       diagRunning = false;
       _notify();
     }
+  }
+
+  // ---- проверка сервисов через активный выход (по кнопке, результат не хранится) ----
+
+  ServiceReportDto? serviceReport;
+  bool serviceChecking = false;
+  String serviceError = '';
+
+  Future<void> runServiceCheck() async {
+    if (serviceChecking) return;
+    serviceChecking = true;
+    serviceError = '';
+    _notify();
+    try {
+      serviceReport = await api.serviceCheck();
+    } on ApiException catch (e) {
+      serviceError = e.message;
+    } catch (e) {
+      serviceError = 'Проверка не удалась: $e';
+    }
+    serviceChecking = false;
+    _notify();
+  }
+
+  // ---- замер QUIC Opener на сети (плитка «QUIC Opener»; по кнопке, результат не хранится) ----
+
+  QuicTestDto? quicReport;
+  bool quicTesting = false;
+  bool quicApplying = false;
+  String quicError = '';
+
+  Future<void> runQuicTest() async {
+    if (quicTesting) return;
+    quicTesting = true;
+    quicError = '';
+    _notify();
+    try {
+      quicReport = await api.quicTest();
+    } on ApiException catch (e) {
+      quicError = e.message;
+    } catch (e) {
+      quicError = 'Замер не удался: $e';
+    }
+    quicTesting = false;
+    _notify();
+  }
+
+  /// Применяет лучший вариант замера: демон записывает настройки и один раз перезапускает ядро.
+  Future<void> applyQuicBest() async {
+    final best = quicReport?.best ?? '';
+    if (best.isEmpty || quicApplying) return;
+    quicApplying = true;
+    quicError = '';
+    _notify();
+    try {
+      await api.quicApply(best);
+      toast = best == 'off' ? 'QUIC Opener выключен' : 'Применено: $best';
+    } on ApiException catch (e) {
+      quicError = e.message;
+    } catch (e) {
+      quicError = 'Не применилось: $e';
+    }
+    await loadSettings();
+    quicApplying = false; // после перечитывания настроек: пока они грузились, кнопка «Применить лучший» была активна и второе нажатие перезапускало ядро ещё раз
+    _notify();
+  }
+  /// Автоподбор профиля desync под сеть (без записи в правила: результат подставляется в диалог правила).
+  Future<DesyncPickDto> desyncPick(List<String> domains) => api.desyncPick(domains: domains);
+
+  // ---- трафик по программам (локально, по умолчанию выключено) ----
+
+  AppTrafficDto appTraffic = const AppTrafficDto();
+
+  Future<void> loadAppTraffic() async {
+    try {
+      appTraffic = await api.appTraffic(days: 7);
+      _notify();
+    } catch (_) {}
+  }
+
+  Future<void> setAppTrafficOn(bool on) async {
+    try {
+      await api.setAppTraffic(on);
+      toast = on ? 'Учёт по программам включён' : 'Учёт по программам выключен';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('Не удалось переключить учёт: $e');
+    }
+    await loadAppTraffic();
+  }
+
+  Future<void> clearAppTraffic() async {
+    try {
+      await api.clearAppTraffic();
+      toast = 'Статистика по программам стёрта';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('Не удалось стереть статистику: $e');
+    }
+    await loadAppTraffic();
+  }
+
+  // ---- копия в WebDAV ----
+
+  WebDavDto webdavCfg = const WebDavDto();
+
+  Future<void> loadWebdav() async {
+    try {
+      webdavCfg = await api.webdav();
+      _notify();
+    } catch (_) {}
+  }
+
+  /// Сохранить адрес и логин; пароль null — оставить прежний. Пустой адрес стирает настройки. Возвращает true при успехе.
+  Future<bool> saveWebdav({required String url, required String user, String? password, String? passphrase}) async {
+    try {
+      webdavCfg = await api.setWebdav(url: url, user: user, password: password, passphrase: passphrase);
+      _notify();
+      return true;
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('Не удалось сохранить настройки WebDAV: $e');
+    }
+    _notify();
+    return false;
+  }
+
+  /// Проверить доступ и сообщить, есть ли копия на сервере.
+  Future<void> webdavCheck() async {
+    try {
+      final r = await api.webdavCheck();
+      toast = r.exists ? 'WebDAV доступен, копия на сервере есть (${fmtBytes(r.size)})' : 'WebDAV доступен, копии на сервере пока нет';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('Проверка WebDAV не удалась: $e');
+    }
+    _notify();
+  }
+
+  Future<void> webdavSend() async {
+    try {
+      final r = await api.webdavUpload();
+      toast = 'Копия отправлена в WebDAV (${fmtBytes(r.size)})';
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('Не удалось отправить копию: $e');
+    }
+    _notify();
+  }
+
+  /// Скачать копию с WebDAV и применить через то же подтверждение, что у файловой копии («Копия изменит»).
+  /// Копия на сервере зашифрована: демон отвечает 409, тогда у пользователя спрашивается парольная фраза ([askPassphrase], до трёх попыток).
+  Future<bool> webdavRestore({Future<bool> Function(String summary)? confirm, Future<String?> Function(bool wrong)? askPassphrase}) async {
+    try {
+      Map<String, dynamic> doc;
+      try {
+        doc = await api.webdavFetch();
+      } on ApiException catch (e) {
+        if (e.status != 409 || askPassphrase == null) rethrow;
+        var wrong = false;
+        Map<String, dynamic>? got;
+        for (var i = 0; i < 3 && got == null; i++) {
+          final phrase = await askPassphrase(wrong);
+          if (phrase == null || phrase.isEmpty) return false;
+          try {
+            got = await api.webdavFetch(passphrase: phrase);
+          } on ApiException catch (e2) {
+            if (e2.status != 400 || !e2.message.contains('парольная фраза')) rethrow;
+            wrong = true;
+          }
+        }
+        if (got == null) {
+          _fail('Парольная фраза не подошла');
+          _notify();
+          return false;
+        }
+        doc = got;
+      }
+      if (confirm != null && !await confirm(backupSummary(doc))) return false;
+      toast = await api.backupImport(doc);
+      await Future.wait([loadSettings(), loadNodes(), loadOwn(), loadRules()]);
+      _notify();
+      return true;
+    } on ApiException catch (e) {
+      _fail(e.message);
+    } catch (e) {
+      _fail('Не удалось восстановить из WebDAV: $e');
+    }
+    _notify();
+    return false;
   }
 
   Future<void> loadDaily() async {
@@ -1395,6 +1944,57 @@ class AppModel extends ChangeNotifier {
     return false;
   }
 
+  /// Добавить свои серверы из файлов конфигов (WireGuard / AmneziaWG и др.): каждый файл идёт тем же путём, что вставленный текст
+  /// (POST /v1/own-nodes). Сообщения содержат имя файла, но не его содержимое (в нём приватные ключи). Возвращает true, если что-то принято.
+  Future<bool> addOwnFiles(List<ConfFile> files) async {
+    toast = null;
+    final lines = <String>[];
+    var okAny = false;
+    for (final f in files) {
+      try {
+        final r = await api.addOwn(f.text);
+        lines.add(files.length == 1 ? r : '${f.name}: $r');
+        okAny = true;
+      } on ApiException catch (e) {
+        lines.add('${f.name}: ${e.message}');
+      } catch (_) {
+        lines.add('${f.name}: не удалось добавить');
+      }
+    }
+    if (okAny) {
+      toast = lines.join('\n');
+      await loadOwn();
+      await loadNodes();
+    } else {
+      _fail(lines.join('\n'));
+    }
+    _notify();
+    return okAny;
+  }
+
+  /// Выбрать файл(ы) системным окном и добавить как свои серверы. [pick] подменяется в тестах. Отмена выбора ничего не меняет.
+  Future<bool> importOwnFromFiles({Future<List<ConfFile>> Function()? pick}) async {
+    final List<ConfFile> files;
+    try {
+      files = await (pick ?? _pickConfFiles)();
+    } on ConfFileException catch (e) {
+      _fail(e.message);
+      _notify();
+      return false;
+    } on PlatformException catch (e) {
+      _fail(e.code == 'toobig' ? '${e.message}: файл больше ${kConfMaxBytes ~/ 1024} КБ, это не конфиг' : 'Не удалось открыть файл');
+      _notify();
+      return false;
+    }
+    if (files.isEmpty) return false; // выбор отменён
+    return addOwnFiles(files);
+  }
+
+  static Future<List<ConfFile>> _pickConfFiles() async {
+    final paths = await pickConfPaths();
+    return paths.isEmpty ? const [] : readConfFiles(paths);
+  }
+
   /// Данные для подключения других устройств к прокси (после включения раздачи ядро перезапускается: данные читаются после перезапуска).
   ProxyShareDto? proxyShare;
 
@@ -1408,14 +2008,17 @@ class AppModel extends ChangeNotifier {
   /// Ссылка на узел, которую предлагаем добавить (из другого приложения или из буфера обмена): оболочка показывает вопрос и очищает поле.
   String? importOffer;
   String? _lastClipOffer; // последняя ссылка из буфера, о которой уже спрашивали: повторно не предлагаем
+  bool Function(String link)? clipWasOffered; // память между запусками (Prefs.clipSeen): ссылку, о которой спрашивали, не предлагаем после перезапуска
+  void Function(String link)? markClipOffered;
 
   /// Предложить добавить узел по ссылке. Ссылка из внешнего приложения предлагается всегда; из буфера — один раз на ссылку.
   void offerImport(String link, {bool fromClipboard = false}) {
     if (!looksLikeImportLink(link)) return;
     final l = link.trim();
     if (fromClipboard) {
-      if (l == _lastClipOffer) return;
+      if (l == _lastClipOffer || (clipWasOffered?.call(l) ?? false)) return;
       _lastClipOffer = l;
+      markClipOffered?.call(l);
     }
     importOffer = l;
     _notify();
@@ -1621,7 +2224,7 @@ class AppModel extends ChangeNotifier {
     }
     var changed = first;
     try {
-      final l = await api.nodes(alive: aliveOnly, limit: aliveOnly ? 400 : 1000);
+      final l = await api.nodes(alive: aliveOnly, limit: aliveOnly ? 400 : 1000, source: activeSourceFilter ?? '');
       changed = changed || _sig(l) != _sig(nodes);
       nodes = l;
       if (nodesError != null) changed = true;
@@ -1648,6 +2251,7 @@ class AppModel extends ChangeNotifier {
       await api.connectNode(n.id);
       toast = 'Активный выход: ${n.proto} ${n.title}';
       probe = null;
+      await _syncProfileAfterConnect();
       await refresh();
     } on ApiException catch (e) {
       toast = 'Не удалось подключиться: ${e.message}';
@@ -1659,6 +2263,20 @@ class AppModel extends ChangeNotifier {
     }
   }
 
+  /// Подключение узла источника с привязанным профилем маршрутизации меняет активный профиль на стороне демона: перечитываем и сообщаем.
+  /// Лишний запрос только если у какого-то источника есть привязка.
+  Future<void> _syncProfileAfterConnect() async {
+    if (!sources.any((s) => s.routeProfile.isNotEmpty)) return;
+    final before = activeProfile?.id;
+    try {
+      profiles = await api.routeProfiles();
+    } catch (_) {
+      return;
+    }
+    final now = activeProfile;
+    if (now != null && before != null && now.id != before) toast = '$toast · профиль маршрутизации: ${now.name}';
+  }
+
   Future<void> connectWarp() async {
     nodeBusy = 'warp';
     toast = null;
@@ -1667,6 +2285,7 @@ class AppModel extends ChangeNotifier {
       await api.connectNode('warp');
       toast = 'Активный выход: Cloudflare WARP';
       probe = null;
+      await _syncProfileAfterConnect();
       await refresh();
     } on ApiException catch (e) {
       toast = 'Не удалось подключиться: ${e.message}';

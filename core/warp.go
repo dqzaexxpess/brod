@@ -1,18 +1,22 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"brod/engine"
+	"brod/paths"
 	"brod/prober"
 	"brod/store"
 	"brod/warp"
@@ -255,6 +259,7 @@ func (c *Core) rechainActive() {
 		return
 	}
 	c.reg[id] = newTag
+	c.noteRegSig(id, rec)
 	_ = c.eng.Remove(oldTag)
 	c.resetHealth() // отсчёт деградации — заново: прежние провалы были из-за WARP, а не узла
 }
@@ -296,46 +301,162 @@ func (c *Core) ProbeWarp(ctx context.Context) (prober.Result, error) {
 
 // ---- ручная регистрация и импорт аккаунта WARP ----
 
-// WarpRegisterTimeout — сколько ждать регистрацию (прямой путь плюс запасной через узел).
-const WarpRegisterTimeout = 45 * time.Second
+// WarpRegisterTimeout — сколько ждать регистрацию целиком (прямой путь, прокси, активный узел).
+const WarpRegisterTimeout = 90 * time.Second
 
-// RegisterWarp создаёт аккаунт WARP и сохраняет его в warp-account.json (права 0600). Сначала напрямую (с запасным путём без SNI), а если
-// сеть режет и его, через вход приложений — то есть через активный узел, если он выбран. Уже настроенный WARP заменяется только при replace.
-// Ядро собирается с аккаунтом при создании: после вызова демон пересоздаёт ядро (supervisor.Restart).
+// ErrWarpRegister — ни один путь регистрации не сработал (текст ошибки: итог по каждому шагу).
+var ErrWarpRegister = errors.New("регистрация WARP не удалась")
+
+// SetWarpRegHosts — дополнительные хосты API регистрации (DNS-имена через запятую); встроенный api.cloudflareclient.com пробуется первым.
+const SetWarpRegHosts = "warp.reg_hosts"
+
+func warpRegHostsSetting(v string) error {
+	if _, err := warp.ParseRegHosts(v); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return nil
+}
+
+// warpRegisterFn — точка подмены в тестах (в бою warp.RegisterHosts).
+var warpRegisterFn = warp.RegisterHosts
+
+// RegisterWarp создаёт аккаунт WARP без своего прокси (см. RegisterWarpVia).
 func (c *Core) RegisterWarp(ctx context.Context, replace bool) error {
+	return c.RegisterWarpVia(ctx, replace, "")
+}
+
+// RegisterWarpVia создаёт аккаунт WARP и сохраняет его в warp-account.json (права 0600). Пути по очереди: напрямую (все хосты API регистрации,
+// у встроенного ещё и запасной путь без SNI), затем через прокси proxyURL (socks5/http, если задан), затем через вход приложений, то есть через
+// активный узел, если он выбран и VPN включён (при выключенном VPN шаг пропускается с пояснением в итоге). Если ничего не вышло, ошибка содержит итог по каждому шагу. Настроенный WARP заменяется только при replace.
+// Ядро собирается с аккаунтом при создании: после вызова демон пересоздаёт ядро (supervisor.Restart).
+func (c *Core) RegisterWarpVia(ctx context.Context, replace bool, proxyURL string) error {
 	if c.warpOn && !replace {
 		return fmt.Errorf("%w: WARP уже настроен (заменить: replace)", ErrInvalid)
 	}
-	ctx, cancel := context.WithTimeout(ctx, WarpRegisterTimeout)
-	defer cancel()
-	acc, err := warp.Register(ctx, nil)
-	if err != nil {
-		if st, serr := c.Status(); serr == nil && st.Active != nil {
-			addr, user, pass := c.AppProxy()
-			u := &url.URL{Scheme: "http", User: url.UserPassword(user, pass), Host: addr}
-			hc := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true}}
-			if a2, err2 := warp.Register(ctx, hc); err2 == nil {
-				acc, err = a2, nil
-			} else {
-				err = fmt.Errorf("%w; через активный узел: %v", err, err2)
-			}
+	return c.registerSteps(ctx, proxyURL, func(ctx context.Context, hc *http.Client, extra []string) (error, error) {
+		acc, err := warpRegisterFn(ctx, hc, extra)
+		if err != nil {
+			return err, nil
 		}
-	}
-	if err != nil {
-		return err
-	}
-	return c.saveWarpAccount(acc)
+		return nil, c.saveWarpAccount(acc)
+	})
 }
 
-// ImportWarp сохраняет готовый аккаунт WARP (файл warp-account.json от `warp register` или другого устройства). Проверяет, что в нём есть
-// всё нужное для подключения; уже настроенный WARP заменяется только при replace.
+// registerSteps перебирает пути регистрации: напрямую (все хосты API, у встроенного ещё и запасной путь без SNI), через прокси proxyURL
+// (socks5/http, если задан), через вход приложений, то есть через активный узел. attempt делает одну попытку по клиенту hc (nil — прямое
+// соединение): первая ошибка — регистрации (идём к следующему пути), вторая — сохранения результата (на ней всё заканчивается: устройство
+// уже заведено). Если ничего не вышло, ошибка содержит итог по каждому шагу.
+func (c *Core) registerSteps(ctx context.Context, proxyURL string, attempt func(ctx context.Context, hc *http.Client, extra []string) (regErr, saveErr error)) error {
+	proxyURL = strings.TrimSpace(proxyURL)
+	var proxySecrets []string // логин и пароль прокси: в итог ошибки не попадают
+	if u, err := url.Parse(proxyURL); err == nil && u.User != nil {
+		pw, _ := u.User.Password()
+		proxySecrets = []string{pw}
+		if len(u.User.Username()) >= 4 { // короткий логин вроде «u» исказил бы весь текст
+			proxySecrets = append(proxySecrets, u.User.Username())
+		}
+	}
+	var pc *http.Client
+	if proxyURL != "" {
+		var err error
+		if pc, err = warp.ProxyClient(proxyURL, 25*time.Second); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+	}
+	var extra []string
+	if v, ok, _ := c.st.Setting(SetWarpRegHosts); ok {
+		extra, _ = warp.ParseRegHosts(v)
+	}
+	ctx, cancel := context.WithTimeout(ctx, WarpRegisterTimeout)
+	defer cancel()
+	sctx, sc := context.WithTimeout(ctx, 35*time.Second)
+	derr, saveErr := attempt(sctx, nil, extra)
+	sc()
+	if derr == nil {
+		return saveErr
+	}
+	steps := []string{"напрямую: " + redactMsg(derr.Error(), proxySecrets...)}
+
+	if pc == nil {
+		steps = append(steps, "через прокси: не задан")
+	} else {
+		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
+		err, saveErr := attempt(pctx, pc, extra)
+		pcancel()
+		if err == nil {
+			return saveErr
+		}
+		steps = append(steps, "через прокси: "+redactMsg(err.Error(), proxySecrets...))
+	}
+
+	if st, serr := c.Status(); serr != nil || st.Active == nil {
+		steps = append(steps, "через узел: нет активного узла")
+	} else if !c.VPNEnabled() {
+		// без VPN (TUN) выбранный узел трафик приложений не ведёт: шаг «через узел» выглядел бы как попытка, которой на деле нет
+		steps = append(steps, "через узел: пропущено, VPN выключен (включите VPN, чтобы регистрация шла через выбранный узел)")
+	} else {
+		addr, user, pass := c.AppProxy()
+		u := &url.URL{Scheme: "http", User: url.UserPassword(user, pass), Host: addr}
+		hc := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true}}
+		nctx, ncancel := context.WithTimeout(ctx, 30*time.Second)
+		err, saveErr := attempt(nctx, hc, extra)
+		ncancel()
+		if err == nil {
+			return saveErr
+		}
+		steps = append(steps, "через узел: "+redactMsg(err.Error(), pass))
+	}
+	return fmt.Errorf("%w. %s", ErrWarpRegister, capitalizeSteps(steps))
+}
+
+// redactMsg прячет секрет (пароль прокси) в тексте итога, если он туда попал.
+func redactMsg(s string, secrets ...string) string {
+	for _, x := range secrets {
+		if x != "" {
+			s = strings.ReplaceAll(s, x, "***")
+		}
+	}
+	return s
+}
+
+// capitalizeSteps склеивает шаги в предложения: «Напрямую: …. Через прокси: …. Через узел: ….»
+func capitalizeSteps(steps []string) string {
+	out := make([]string, len(steps))
+	for i, s := range steps {
+		r := []rune(s)
+		if len(r) > 0 {
+			r[0] = []rune(strings.ToUpper(string(r[0])))[0]
+		}
+		out[i] = string(r) + "."
+	}
+	return strings.Join(out, " ")
+}
+
+// ImportWarp сохраняет готовый аккаунт WARP: файл warp-account.json (от `warp register` или другого устройства) либо текст конфига
+// wg-quick .conf (WARP от wgcf и подобных генераторов: PrivateKey, Address, PublicKey и Endpoint пира). Проверяет, что есть всё нужное для
+// подключения; уже настроенный WARP заменяется только при replace.
 func (c *Core) ImportWarp(raw []byte, replace bool) error {
 	if c.warpOn && !replace {
 		return fmt.Errorf("%w: WARP уже настроен (заменить: replace)", ErrInvalid)
 	}
 	var acc warp.Account
-	if err := json.Unmarshal(raw, &acc); err != nil {
+	if t := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))); len(t) > 0 && t[0] != '{' {
+		a, err := warp.ParseConf(string(t))
+		if err != nil {
+			return fmt.Errorf("%w: это не аккаунт WARP (ни JSON, ни конфиг wg-quick): %v", ErrInvalid, err)
+		}
+		acc = *a
+	} else if err := json.Unmarshal(t, &acc); err != nil {
 		return fmt.Errorf("%w: это не файл аккаунта WARP (%v)", ErrInvalid, err)
+	}
+	if err := acc.ValidateAWG(); err != nil {
+		return fmt.Errorf("%w: параметры AmneziaWG: %v", ErrInvalid, err)
+	}
+	if !acc.HasWireGuard() && acc.Masque != nil { // аккаунт только с MASQUE-устройством
+		if err := acc.Masque.Validate(); err != nil {
+			return fmt.Errorf("%w: данные MASQUE: %v", ErrInvalid, err)
+		}
+		return c.saveWarpAccount(&acc)
 	}
 	if acc.PrivateKey == "" || acc.PeerPublicKey == "" || acc.AddrV4 == "" {
 		return fmt.Errorf("%w: в аккаунте не хватает полей (нужны private_key, peer_public_key, addr_v4)", ErrInvalid)
@@ -350,6 +471,18 @@ func (c *Core) ImportWarp(raw []byte, replace bool) error {
 
 // saveWarpAccount пишет аккаунт атомарно: временный файл с правами 0600 и переименование (при обрыве прежний аккаунт цел).
 func (c *Core) saveWarpAccount(acc *warp.Account) error {
+	if acc.Masque == nil { // замена WireGuard-аккаунта не должна стирать зарегистрированное MASQUE-устройство
+		if old, _ := readWarpAccountFile(c.cfg.WarpAccountFile); old != nil {
+			cp := *acc
+			cp.Masque = old.Masque
+			acc = &cp
+		}
+	}
+	return c.writeWarpAccountFile(acc)
+}
+
+// writeWarpAccountFile пишет файл как есть, без слияния.
+func (c *Core) writeWarpAccountFile(acc *warp.Account) error {
 	b, err := json.MarshalIndent(acc, "", " ")
 	if err != nil {
 		return err
@@ -357,6 +490,10 @@ func (c *Core) saveWarpAccount(acc *warp.Account) error {
 	tmp := c.cfg.WarpAccountFile + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
+	}
+	// Windows: ACL до переименования (DACL переезжает вместе с файлом), чтобы приватный ключ ни на миг не был читаем остальным пользователям
+	if err := paths.HardenFile(tmp); err != nil {
+		log.Printf("WARP: права на файл аккаунта: %v", err)
 	}
 	if err := os.Rename(tmp, c.cfg.WarpAccountFile); err != nil {
 		_ = os.Remove(tmp)

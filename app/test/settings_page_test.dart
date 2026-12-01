@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:brod/src/api.dart';
 import 'package:brod/src/model.dart';
+import 'package:brod/src/prefs.dart';
 import 'package:brod/src/settings_page.dart';
 
 class _Api implements DaemonApi {
@@ -63,6 +64,18 @@ void main() {
     await tester.tap(find.text('Проверять обновления раз в сутки'));
     await tester.pumpAndSettle();
     expect((m.api as _Api).puts, contains('update.check=0'));
+    m.dispose();
+  });
+
+  testWidgets('«Не переключаться на узлы в России»: виден, включён по умолчанию, пишет настройку', (tester) async {
+    final m = await _pump(tester, const Size(1200, 800));
+    const title = 'Не переключаться автоматически на узлы в России';
+    expect(find.text(title), findsOneWidget);
+    expect(m.avoidRu, true, reason: 'записи нет: по умолчанию включено');
+    expect(tester.widget<SwitchListTile>(find.widgetWithText(SwitchListTile, title)).value, true);
+    await tester.tap(find.text(title));
+    await tester.pumpAndSettle();
+    expect((m.api as _Api).puts, contains('connect.avoid_ru=0'));
     m.dispose();
   });
 
@@ -144,6 +157,55 @@ void main() {
     await tester.pumpAndSettle();
     expect(shown, 1, reason: 'переключились на вкладку «Узлы»');
     expect(m.toast, contains('Показать QR-код'), reason: 'подсказка, где находится действие');
+    m.dispose();
+  });
+
+  testWidgets('оформление: «Цвета системы» видны только когда система даёт акцент, выбор пишется в Prefs', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final m = AppModel(_Api(), pollEvery: const Duration(hours: 1));
+    final p = Prefs();
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SettingsPage(model: m, prefs: p))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Оформление'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('accent-system')), findsNothing, reason: 'не Android 12+: плитки нет');
+    p.setSystemSeed(0xFF336699);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('accent-system')));
+    await tester.pumpAndSettle();
+    expect(p.accent, Prefs.systemAccentChoice);
+    expect(p.accentColor.toARGB32(), 0xFF336699);
+    // обычный акцент возвращается выбором из палитры
+    await tester.tap(find.byTooltip('Синий'));
+    await tester.pumpAndSettle();
+    expect(p.accent, 1);
+    m.dispose();
+  });
+
+  testWidgets('о приложении: переключатель «Что нового» меняет Prefs', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final m = AppModel(_Api(), pollEvery: const Duration(hours: 1));
+    final p = Prefs();
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SettingsPage(model: m, prefs: p))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('О приложении и обновление'));
+    await tester.pumpAndSettle();
+    expect(p.showWhatsNew, true);
+    await tester.tap(find.text('Показывать «Что нового» после обновления'));
+    await tester.pumpAndSettle();
+    expect(p.showWhatsNew, false);
+    m.dispose();
+  });
+
+  testWidgets('«Сохранить копию»: подпись предупреждает про аккаунт WARP и секретность файла', (tester) async {
+    final m = await _pump(tester, const Size(420, 900));
+    await tester.tap(find.text('Данные и диагностика'));
+    await tester.pumpAndSettle();
+    final sub = find.textContaining('аккаунт WARP с ключами');
+    expect(sub, findsOneWidget);
+    expect(tester.widget<Text>(sub).data, contains('храните как секрет'));
     m.dispose();
   });
 }

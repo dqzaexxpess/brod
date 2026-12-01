@@ -244,3 +244,23 @@ func TestStaleCacheNotParsedWhenSkipped(t *testing.T) {
 		t.Fatal("без кэша и сети должна быть ошибка")
 	}
 }
+
+// Профиль маршрутизации из заголовка подписки: только заголовки (не тело), имена routing / x-routing / happ-routing / profile-routing,
+// слишком длинное значение отбрасывается. Ничего не разбирается: это делает ядро.
+func TestParseMetaRouting(t *testing.T) {
+	for _, name := range []string{"Routing", "X-Routing", "Happ-Routing", "Profile-Routing"} {
+		h := http.Header{}
+		h.Set(name, "  happ://routing/onadd/e30=  ")
+		if m := ParseMeta(h, nil); m.Routing != "happ://routing/onadd/e30=" || m.IsZero() {
+			t.Fatalf("%s: %+v", name, m)
+		}
+	}
+	if m := ParseMeta(nil, []byte("# routing: happ://routing/onadd/e30=\nvless://a@h:1\n")); m.Routing != "" {
+		t.Fatalf("из тела профиль не берётся: %+v", m)
+	}
+	h := http.Header{}
+	h.Set("Routing", strings.Repeat("a", MaxRouting+1))
+	if m := ParseMeta(h, nil); m.Routing != "" {
+		t.Fatal("слишком длинное значение должно отбрасываться")
+	}
+}

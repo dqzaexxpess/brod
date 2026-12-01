@@ -217,6 +217,13 @@ var (
 	notifySender atomic.Pointer[sender]
 )
 
+// tvBuild — сборка приложения для Android TV (флаг приходит из Gradle через BuildConfig/ресурс до Start). От него зависит ключ платформы
+// обновлений: ТВ-сборка берёт только файл android-tv-* из отдельного манифеста, телефонная — только android-arm64.
+var tvBuild atomic.Bool
+
+// SetTVBuild сообщает ядру, что это ТВ-сборка. Вызывать до Start/StartVPN (иначе первый конфиг уйдёт с телефонным ключом).
+func SetTVBuild(on bool) { tvBuild.Store(on) }
+
 // SetNotifier задаёт показ уведомлений приложением.
 func SetNotifier(n Notifier) { notifier.Store(&n) }
 

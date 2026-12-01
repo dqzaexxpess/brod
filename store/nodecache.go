@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/binary"
 	"net/netip"
+	"strings"
 	"sync"
 )
 
@@ -15,6 +16,7 @@ type NodeLite struct {
 	ID, Class                                       string
 	Favorite, Pinned, Insecure, NoSecurity, Present bool
 	LastSeen                                        int64  // unix-секунды
+	IP6                                             bool   // адрес сервера — IPv6-литерал (для пропуска узлов WireGuard, когда у хоста нет IPv6)
 	IP4                                             uint32 // адрес сервера, если это IPv4-литерал (0 — домен или IPv6): для оценки по белым спискам мобильной сети
 }
 
@@ -53,9 +55,13 @@ WHERE EXISTS(SELECT 1 FROM node_sources ns WHERE ns.node=n.id AND ns.present=1)`
 		if err := rows.Scan(&l.ID, &l.Class, &fav, &pin, &ins, &nosec, &l.LastSeen, &server); err != nil {
 			return nil, err
 		}
-		if a, err := netip.ParseAddr(server); err == nil && a.Is4() {
-			b := a.As4()
-			l.IP4 = binary.BigEndian.Uint32(b[:])
+		if a, err := netip.ParseAddr(strings.Trim(server, "[]")); err == nil {
+			if a.Is4() {
+				b := a.As4()
+				l.IP4 = binary.BigEndian.Uint32(b[:])
+			} else if !a.Is4In6() {
+				l.IP6 = true
+			}
 		}
 		if c, ok := classes[l.Class]; ok {
 			l.Class = c

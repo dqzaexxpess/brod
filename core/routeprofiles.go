@@ -40,6 +40,10 @@ type storedProfile struct {
 type profilesDoc struct {
 	Active string          `json:"active"`
 	List   []storedProfile `json:"list"`
+	// Bindings: источник подписки → id профиля, который включается при подключении узлом этого источника (routebind.go).
+	Bindings map[string]string `json:"bindings,omitempty"`
+	// AutoFrom: профиль, который был активен до автоматического переключения привязкой; к нему возвращаемся при подключении узла без привязки.
+	AutoFrom string `json:"auto_from,omitempty"`
 }
 
 // RouteProfileInfo — профиль для списка.
@@ -229,11 +233,13 @@ func (c *Core) DeleteRouteProfile(id, initiator string) error {
 		return fmt.Errorf("%w: активный профиль удалить нельзя (сначала переключитесь на другой)", ErrInvalid)
 	}
 	d.List = append(d.List[:i], d.List[i+1:]...)
+	d.dropProfileRefs(id)
 	return c.saveProfiles(d)
 }
 
 // ActivateRouteProfile делает профиль активным: правила текущего сохраняются в нём, route.rules заменяется правилами выбранного. Применение —
-// перезапуском VPN (делает вызывающий, как после PutRouteRules). При ошибке всё остаётся как было.
+// перезапуском VPN (делает вызывающий, как после PutRouteRules). При ошибке всё остаётся как было. Ручной выбор отменяет «возврат»
+// после автоматического переключения привязкой источника: теперь это выбор пользователя.
 func (c *Core) ActivateRouteProfile(id, initiator string) error {
 	profMu.Lock()
 	defer profMu.Unlock()
@@ -241,30 +247,39 @@ func (c *Core) ActivateRouteProfile(id, initiator string) error {
 	if err != nil {
 		return err
 	}
-	i := d.find(id)
-	if i < 0 {
+	if d.find(id) < 0 {
 		return fmt.Errorf("%w: профиль %q не найден", store.ErrNotFound, id)
 	}
 	if id == d.Active {
+		if d.AutoFrom != "" {
+			d.AutoFrom = ""
+			return c.saveProfiles(d)
+		}
 		return nil
 	}
+	return c.switchLocked(d, id, "", initiator)
+}
+
+// switchLocked переключает активный профиль (profMu взят): правила текущего уходят в его запись, route.rules заменяется правилами id,
+// AutoFrom становится autoFrom. При ошибке прежний документ возвращается.
+func (c *Core) switchLocked(d profilesDoc, id, autoFrom, initiator string) error {
+	i := d.find(id)
 	cur, err := c.RouteRules()
 	if err != nil {
 		return err
 	}
-	prev := d
-	prev.List = append([]storedProfile(nil), d.List...)
 	next := d
 	next.List = append([]storedProfile(nil), d.List...)
 	next.List[next.find(d.Active)].Rules = cloneRules(cur)
 	target := cloneRules(next.List[i].Rules)
 	next.List[i].Rules = nil
 	next.Active = id
+	next.AutoFrom = autoFrom
 	if err := c.saveProfiles(next); err != nil {
 		return err
 	}
 	if err := c.PutRouteRules(target, initiator); err != nil {
-		_ = c.saveProfiles(prev)
+		_ = c.saveProfiles(d)
 		return err
 	}
 	return nil
@@ -304,47 +319,76 @@ func (c *Core) ShareRouteProfile(id string) (string, error) {
 	return shareLinkPrefix + base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// ImportRouteProfile разбирает ссылку brod://route/… или JSON и создаёт из него профиль (не активирует: сначала посмотреть правила).
+// ImportRouteProfile разбирает ссылку brod://route/…, happ://routing/… или JSON и создаёт из него профиль (не активирует: сначала посмотреть правила).
 // Чужие правила проходят ту же проверку, что и свои; id выдаются заново.
 func (c *Core) ImportRouteProfile(text, name, initiator string) (RouteProfileInfo, error) {
+	doc, _, err := parseProfileText(text)
+	if err != nil {
+		return RouteProfileInfo{}, err
+	}
+	profMu.Lock()
+	defer profMu.Unlock()
+	d, err := c.loadProfiles()
+	if err != nil {
+		return RouteProfileInfo{}, err
+	}
+	info, _, err := c.addImportedLocked(d, doc, name, initiator)
+	return info, err
+}
+
+// parseProfileText разбирает текст профиля (ссылка Brod, ссылка или JSON Happ, JSON профиля Brod, голый список правил) и проверяет каждое
+// правило валидатором ручного ввода (id выдаются заново). Второй результат — что из чужого формата не перенесено (для показа пользователю).
+func parseProfileText(text string) (shareDoc, []string, error) {
 	text = strings.TrimSpace(text)
 	if len(text) > maxShareSize {
-		return RouteProfileInfo{}, fmt.Errorf("%w: слишком большой профиль", ErrInvalid)
-	}
-	raw := []byte(text)
-	if strings.HasPrefix(text, shareLinkPrefix) {
-		b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimPrefix(text, shareLinkPrefix), "="))
-		if err != nil {
-			return RouteProfileInfo{}, fmt.Errorf("%w: ссылка повреждена", ErrInvalid)
-		}
-		raw = b
+		return shareDoc{}, nil, fmt.Errorf("%w: слишком большой профиль", ErrInvalid)
 	}
 	var doc shareDoc
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil {
-		var bare []RouteRule // допускаем и голый список правил
-		d2 := json.NewDecoder(bytes.NewReader(raw))
-		d2.DisallowUnknownFields()
-		if err2 := d2.Decode(&bare); err2 != nil {
-			return RouteProfileInfo{}, fmt.Errorf("%w: не профиль маршрутизации: %v", ErrInvalid, err)
+	var notes []string
+	if raw, ok := happRouting(text); ok {
+		var err error
+		if doc, notes, err = happToProfile(raw); err != nil {
+			return shareDoc{}, nil, fmt.Errorf("%w: профиль Happ: %v", ErrInvalid, err)
 		}
-		doc = shareDoc{V: 1, Rules: bare}
+	} else {
+		raw := []byte(text)
+		if strings.HasPrefix(text, shareLinkPrefix) {
+			b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimPrefix(text, shareLinkPrefix), "="))
+			if err != nil {
+				return shareDoc{}, nil, fmt.Errorf("%w: ссылка повреждена", ErrInvalid)
+			}
+			raw = b
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&doc); err != nil {
+			var bare []RouteRule // допускаем и голый список правил
+			d2 := json.NewDecoder(bytes.NewReader(raw))
+			d2.DisallowUnknownFields()
+			if err2 := d2.Decode(&bare); err2 != nil {
+				return shareDoc{}, nil, fmt.Errorf("%w: не профиль маршрутизации: %v", ErrInvalid, err)
+			}
+			doc = shareDoc{V: 1, Rules: bare}
+		}
 	}
 	if doc.V != 1 {
-		return RouteProfileInfo{}, fmt.Errorf("%w: версия профиля %d не поддерживается", ErrInvalid, doc.V)
+		return shareDoc{}, nil, fmt.Errorf("%w: версия профиля %d не поддерживается", ErrInvalid, doc.V)
 	}
 	if len(doc.Rules) == 0 || len(doc.Rules) > maxRouteRules {
-		return RouteProfileInfo{}, fmt.Errorf("%w: в профиле должно быть от 1 до %d правил", ErrInvalid, maxRouteRules)
+		return shareDoc{}, nil, fmt.Errorf("%w: в профиле должно быть от 1 до %d правил", ErrInvalid, maxRouteRules)
 	}
 	for i := range doc.Rules {
 		doc.Rules[i].ID = newRuleID()
 		if err := doc.Rules[i].validate(); err != nil {
-			return RouteProfileInfo{}, fmt.Errorf("%w: правило %d: %v", ErrInvalid, i+1, err)
+			return shareDoc{}, nil, fmt.Errorf("%w: правило %d: %v", ErrInvalid, i+1, err)
 		}
 	}
-	profMu.Lock()
-	defer profMu.Unlock()
+	return doc, notes, nil
+}
+
+// addImportedLocked добавляет разобранный профиль (profMu взят, d — свежий документ): название по умолчанию из профиля, при совпадении
+// добавляется «(2)». Профиль не активируется.
+func (c *Core) addImportedLocked(d profilesDoc, doc shareDoc, name, initiator string) (RouteProfileInfo, profilesDoc, error) {
 	if strings.TrimSpace(name) == "" {
 		name = doc.Name
 	}
@@ -353,20 +397,22 @@ func (c *Core) ImportRouteProfile(text, name, initiator string) (RouteProfileInf
 	}
 	name, err := cleanProfileName(name)
 	if err != nil {
-		return RouteProfileInfo{}, err
-	}
-	d, err := c.loadProfiles()
-	if err != nil {
-		return RouteProfileInfo{}, err
+		return RouteProfileInfo{}, d, err
 	}
 	if len(d.List) >= maxRouteProfiles {
-		return RouteProfileInfo{}, fmt.Errorf("%w: профилей больше %d", ErrInvalid, maxRouteProfiles)
+		return RouteProfileInfo{}, d, fmt.Errorf("%w: профилей больше %d", ErrInvalid, maxRouteProfiles)
 	}
 	base := name
 	for n := 2; d.nameTaken(name); n++ {
 		name = fmt.Sprintf("%s (%d)", base, n)
 	}
-	return c.addProfile(d, name, doc.Rules, initiator)
+	id := newRuleID()
+	d.List = append(d.List, storedProfile{ID: id, Name: name, Rules: doc.Rules})
+	if err := c.saveProfiles(d); err != nil {
+		return RouteProfileInfo{}, d, err
+	}
+	c.bus.Publish(store.Event{Kind: EvSetting, Initiator: initiator, Detail: fmt.Sprintf("%s: профиль «%s», %d правил", SetRouteProfiles, name, len(doc.Rules))})
+	return RouteProfileInfo{ID: id, Name: name, Rules: len(doc.Rules)}, d, nil
 }
 
 // ---- резервная копия ----
@@ -436,6 +482,7 @@ func (c *Core) restoreProfiles(activeName string, others []BackupProfile) (skipp
 		}
 	}
 	d.List = list
+	d.Bindings, d.AutoFrom = nil, "" // id неактивных профилей новые: привязки восстанавливает restoreBindings по названиям
 	return skipped, c.saveProfiles(d)
 }
 

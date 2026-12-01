@@ -131,6 +131,68 @@ class FakeApi implements DaemonApi {
   @override
   Future<void> closeConnection(String id) async => calls.add('close $id');
 
+  bool appStatsOn = false;
+  WebDavDto dav = const WebDavDto(url: 'https://dav.example/brod', user: 'me', hasPassword: true);
+  Map<String, dynamic> davDoc = {'version': 1, 'rules': [1], 'settings': {'killswitch': '0'}};
+  bool davNeedsPhrase = false; // копия на сервере зашифрована: без верной фразы (right) демон отвечает 409 или 400
+
+  @override
+  Future<ServiceReportDto> serviceCheck() async => const ServiceReportDto();
+
+  @override
+  Future<QuicTestDto> quicTest() async => const QuicTestDto();
+
+  @override
+  Future<void> quicApply(String variant) async {}
+  @override
+  Future<DesyncPickDto> desyncPick({List<String> domains = const [], bool apply = false}) async {
+    calls.add('desync pick ${domains.join(',')} apply=$apply');
+    return const DesyncPickDto();
+  }
+
+  @override
+  Future<AppTrafficDto> appTraffic({int days = 7}) async => AppTrafficDto(
+        enabled: appStatsOn,
+        days: days,
+        today: appStatsOn ? const [AppUsageDto('firefox', 10, 90)] : const [],
+        range: appStatsOn ? const [AppUsageDto('firefox', 30, 300), AppUsageDto('git', 5, 5)] : const [],
+      );
+
+  @override
+  Future<void> setAppTraffic(bool on) async {
+    appStatsOn = on;
+    calls.add('appstats $on');
+  }
+
+  @override
+  Future<void> clearAppTraffic() async => calls.add('appstats clear');
+
+  @override
+  Future<WebDavDto> webdav() async => dav;
+
+  @override
+  Future<WebDavDto> setWebdav({required String url, required String user, String? password, String? passphrase}) async {
+    calls.add('dav set $url $user ${password ?? '-'}${passphrase == null ? '' : ' phrase=${passphrase.isEmpty ? 'off' : 'on'}'}');
+    return dav = WebDavDto(url: url, user: user, hasPassword: password != null || dav.hasPassword, insecure: url.startsWith('http://') && (passphrase ?? '').isEmpty, hasPassphrase: passphrase == null ? dav.hasPassphrase : passphrase.isNotEmpty);
+  }
+
+  @override
+  Future<WebDavRemoteDto> webdavCheck() async => const WebDavRemoteDto(exists: true, size: 2048);
+
+  @override
+  Future<WebDavRemoteDto> webdavUpload() async {
+    calls.add('dav upload');
+    return const WebDavRemoteDto(exists: true, size: 4096);
+  }
+
+  @override
+  Future<Map<String, dynamic>> webdavFetch({String passphrase = ''}) async {
+    calls.add('dav fetch${passphrase.isEmpty ? '' : ' phrase=$passphrase'}');
+    if (davNeedsPhrase && passphrase.isEmpty) throw ApiException(409, 'копия на сервере зашифрована: нужна парольная фраза');
+    if (davNeedsPhrase && passphrase != 'right') throw ApiException(400, 'недопустимые данные: неверная парольная фраза или файл копии повреждён');
+    return davDoc;
+  }
+
   @override
   Future<List<String>> engineLog({int n = 300}) async => ['2026-01-01 INFO started', '2026-01-01 ERROR boom'];
 
@@ -286,6 +348,9 @@ class FakeApi implements DaemonApi {
   Future<String> shareRouteProfile(String id) async => 'brod://route/test-$id';
 
   @override
+  Future<RuleTestDto> testRouteRule(String target) async => RuleTestDto(kind: 'domain', host: target);
+
+  @override
   Future<String?> putRouteRules(List<RouteRuleDto> rules) async {
     calls.add('putRules ${rules.length}');
     savedRules = rules.map((e) => e.copy()).toList();
@@ -334,6 +399,30 @@ class FakeApi implements DaemonApi {
 
   @override
   Future<void> removeSource(String name) async => calls.add('rmSource $name');
+
+  @override
+  Future<void> setSourceOptions(String name, String userAgent, bool hwid) async => calls.add('sourceOpts $name');
+
+  @override
+  Future<void> setSourceRouteProfile(String source, String profileId) async => calls.add('sourceProfile $source $profileId');
+
+  List<RouteOfferDto> offers = [];
+
+  @override
+  Future<List<RouteOfferDto>> routeOffers() async => offers;
+
+  @override
+  Future<RouteProfileDto> acceptRouteOffer(String source, {String name = '', bool bind = false}) async {
+    calls.add('offerAccept $source bind=$bind');
+    offers = offers.where((o) => o.source != source).toList();
+    return RouteProfileDto(id: 'new', name: 'Новый', rules: 1);
+  }
+
+  @override
+  Future<void> dismissRouteOffer(String source) async {
+    calls.add('offerDismiss $source');
+    offers = offers.where((o) => o.source != source).toList();
+  }
 
   Map<String, String> sett = {'check.via_warp': '0', 'degrade.action': 'notify', 'notify.level': 'important'};
 
@@ -393,20 +482,46 @@ class FakeApi implements DaemonApi {
   Future<List<WarpScanResultDto>> warpScan({bool apply = true, int stopAtGood = 0}) async => const [];
 
   @override
+  Future<WarpPickDto> warpPick({int top = 5}) async => const WarpPickDto();
+
+  @override
   Future<void> warpParams(Map<String, String> params) async {}
 
   @override
   Future<void> warpReset() async {}
 
   @override
-  Future<String> warpRegister({bool replace = false}) async {
-    calls.add('warp register replace=$replace');
+  Future<String> warpRegister({bool replace = false, String proxy = ''}) async {
+    calls.add('warp register replace=$replace${proxy.isEmpty ? '' : ' proxy'}');
     return 'WARP настроен';
   }
 
   @override
+  Future<String> warpMasqueRegister({bool replace = false, String proxy = ''}) async => 'MASQUE-устройство зарегистрировано';
+
+  @override
+  Future<WarpMasqueProbeDto> warpMasqueProbe() async => const WarpMasqueProbeDto(ok: true);
+  @override
+  Future<WarpMasqueProbeDto> warpProbe() async => const WarpMasqueProbeDto(ok: true);
+
+  @override
+  Future<WarpMasquePickDto> warpMasquePick({bool apply = true}) async => const WarpMasquePickDto();
+
+  @override
+  Future<void> warpMasqueParams(Map<String, String> params) async {}
+
+  @override
+  Future<void> warpAwg(Map<String, String> params) async {}
+
+  @override
   Future<String> warpImport(Map<String, dynamic> account, {bool replace = false}) async {
     calls.add('warp import ${account.keys.length} replace=$replace');
+    return 'Аккаунт WARP загружен';
+  }
+
+  @override
+  Future<String> warpImportText(String text, {bool replace = false}) async {
+    calls.add('warp import text replace=$replace');
     return 'Аккаунт WARP загружен';
   }
 
@@ -429,6 +544,11 @@ class AliveRunner extends DaemonRunner {
   AliveRunner(super.api);
   @override
   Future<String?> ensureRunning() async => null;
+}
+
+class _NoServiceApi extends FakeApi {
+  @override
+  Future<DaemonStatus> status() async => const DaemonStatus(version: '0.4', nodes: 1, present: 1, degraded: false, windowsService: false);
 }
 
 class DownApi extends FakeApi {
@@ -480,6 +600,50 @@ void main() {
   test('статус: режим мобильной сети читается из ответа, по умолчанию не определён', () {
     expect(DaemonStatus.fromJson({'version': 'x', 'nodes': 1, 'present': 1, 'net_mode': 'whitelist'}).netMode, 'whitelist');
     expect(DaemonStatus.fromJson({'version': 'x', 'nodes': 1, 'present': 1}).netMode, '');
+  });
+
+  test('статус: windows_service — по умолчанию true (старый демон, Linux, Android), false только если демон прислал false', () {
+    expect(DaemonStatus.fromJson({'version': 'x', 'nodes': 1, 'present': 1}).windowsService, isTrue);
+    expect(DaemonStatus.fromJson({'version': 'x', 'nodes': 1, 'present': 1, 'windows_service': true}).windowsService, isTrue);
+    expect(DaemonStatus.fromJson({'version': 'x', 'nodes': 1, 'present': 1, 'windows_service': false}).windowsService, isFalse);
+  });
+
+  test('демон не служба Windows: включение VPN спрашивает; «Понятно» не подключает, «Подключить всё равно» подключает и больше не спрашивает', () async {
+    final api = _NoServiceApi();
+    final m = AppModel(api, runner: AliveRunner(api), pollEvery: const Duration(hours: 1));
+    await m.refresh();
+    var asked = 0;
+    var answer = false;
+    m.confirmNoService = () async {
+      asked++;
+      return answer;
+    };
+    await m.setOn(true);
+    expect(asked, 1);
+    expect(api.calls.where((c) => c.startsWith('set on=true')), isEmpty);
+    answer = true;
+    await m.setOn(true);
+    expect(asked, 2);
+    expect(api.calls.where((c) => c.startsWith('set on=true')), hasLength(1));
+    await m.setOn(false);
+    await m.setOn(true);
+    expect(asked, 2, reason: 'после «Подключить всё равно» не переспрашиваем');
+    m.dispose();
+  });
+
+  test('демон — служба: вопроса при включении нет', () async {
+    final api = FakeApi();
+    final m = AppModel(api, runner: AliveRunner(api), pollEvery: const Duration(hours: 1));
+    await m.refresh();
+    var asked = 0;
+    m.confirmNoService = () async {
+      asked++;
+      return false;
+    };
+    await m.setOn(true);
+    expect(asked, 0);
+    expect(api.calls, contains('set on=true mode=null'));
+    m.dispose();
   });
 
   test('главный опрос на экране не чаще раза в 5 секунд', () {
@@ -1187,6 +1351,77 @@ void main() {
     m.dispose();
   });
 
+  test('WebDAV: копия зашифрована: фраза спрашивается, неверная просится снова, отмена не применяет', () async {
+    final api = FakeApi()..davNeedsPhrase = true;
+    final m = AppModel(api, runner: AliveRunner(api), pollEvery: const Duration(hours: 1));
+    await m.start();
+    var asked = 0;
+    final wrongFlags = <bool>[];
+    Future<String?> phrases(bool wrong) async {
+      wrongFlags.add(wrong);
+      return ++asked == 1 ? 'bad' : 'right';
+    }
+    expect(await m.webdavRestore(confirm: (s) async => true, askPassphrase: phrases), true);
+    expect(wrongFlags, [false, true], reason: 'вторая просьба помечена как «не подошла»');
+    expect(api.calls.where((c) => c.startsWith('dav fetch')).toList(), ['dav fetch', 'dav fetch phrase=bad', 'dav fetch phrase=right']);
+    expect(api.lastBackup, isNotNull);
+    // отмена на запросе фразы: ничего не применяется
+    api.lastBackup = null;
+    expect(await m.webdavRestore(confirm: (s) async => true, askPassphrase: (w) async => null), false);
+    expect(api.lastBackup, isNull);
+    // без обработчика (старый вызов): ошибка демона показывается как есть
+    expect(await m.webdavRestore(confirm: (s) async => true), false);
+    expect(m.toast, contains('зашифрована'));
+    // фраза шифрования уходит в настройки только когда её ввели; пустая выключает
+    expect(await m.saveWebdav(url: 'https://x', user: 'me', passphrase: 'новая'), true);
+    expect(api.calls.last, 'dav set https://x me - phrase=on');
+    expect(m.webdavCfg.hasPassphrase, true);
+    expect(await m.saveWebdav(url: 'https://x', user: 'me', passphrase: ''), true);
+    expect(m.webdavCfg.hasPassphrase, false);
+    m.dispose();
+  });
+
+  test('WebDAV: отправка, проверка и восстановление через подтверждение «Копия изменит»', () async {
+    final api = FakeApi();
+    final m = AppModel(api, runner: AliveRunner(api), pollEvery: const Duration(hours: 1));
+    await m.start();
+    await m.loadWebdav();
+    expect(m.webdavCfg.configured, true);
+    expect(m.webdavCfg.insecure, false);
+    await m.webdavSend();
+    expect(api.calls, contains('dav upload'));
+    expect(m.toast, contains('4'), reason: 'размер отправленной копии');
+    // восстановление: отказ в подтверждении не отправляет копию в демон
+    String? shown;
+    expect(await m.webdavRestore(confirm: (s) async { shown = s; return false; }), false);
+    expect(api.lastBackup, isNull);
+    expect(shown, contains('killswitch = 0'));
+    expect(await m.webdavRestore(confirm: (s) async => true), true);
+    expect(api.lastBackup, isNotNull);
+    // настройки: пароль уходит только когда его ввели; http помечается
+    expect(await m.saveWebdav(url: 'http://nas.local/dav', user: 'me'), true);
+    expect(api.calls.last, 'dav set http://nas.local/dav me -');
+    expect(m.webdavCfg.insecure, true);
+    expect(await m.saveWebdav(url: 'https://x', user: 'me', password: 'pw'), true);
+    expect(api.calls.last, 'dav set https://x me pw');
+    m.dispose();
+  });
+
+  test('трафик по программам: включение, чтение, очистка', () async {
+    final api = FakeApi();
+    final m = AppModel(api, runner: AliveRunner(api), pollEvery: const Duration(hours: 1));
+    await m.start();
+    await m.loadAppTraffic();
+    expect(m.appTraffic.enabled, false, reason: 'по умолчанию выключено');
+    await m.setAppTrafficOn(true);
+    expect(m.appTraffic.enabled, true);
+    expect(m.appTraffic.today.single.app, 'firefox');
+    expect(m.appTraffic.range.length, 2);
+    await m.clearAppTraffic();
+    expect(api.calls, containsAll(['appstats true', 'appstats clear']));
+    m.dispose();
+  });
+
   test('список источников от автора: кнопка и переключатель', () async {
     final api = FakeApi();
     final m = AppModel(api, runner: AliveRunner(api), pollEvery: const Duration(hours: 1));
@@ -1229,12 +1464,78 @@ void main() {
     File('${dir.path}/a.json').writeAsStringSync('{"private_key":"k","peer_public_key":"p","addr_v4":"10.0.0.2"}');
     await m.warpImportFile('${dir.path}/a.json', replace: true);
     expect(api.calls, contains('warp import 3 replace=true'));
+    File('${dir.path}/conf.txt').writeAsStringSync('[Interface]\nPrivateKey = x\n');
+    await m.warpImportFile('${dir.path}/conf.txt');
+    expect(api.calls, contains('warp import text replace=false'), reason: 'не JSON: текст конфига уходит демону');
+    await m.warpImportText('  ');
+    expect(m.toastError, true, reason: 'пустой ввод не уходит демону');
+    await m.warpRegister(proxy: 'socks5://127.0.0.1:1080');
+    expect(api.calls, contains('warp register replace=false proxy'));
     File('${dir.path}/bad.json').writeAsStringSync('[1]');
     await m.warpImportFile('${dir.path}/bad.json');
     expect(m.toastError, true, reason: 'не словарь — ошибка, а не вызов демона');
-    expect(api.calls.where((c) => c.startsWith('warp import')).length, 1);
+    expect(api.calls.where((c) => c.startsWith('warp import')).length, 2);
     dir.deleteSync(recursive: true);
     m.dispose();
+  });
+
+  test('шаблон «Обход DPI без VPN»: QUIC отклоняется, трафик напрямую, платформенный способ обхода', () {
+    final desk = dpiBypassRules(android: false, linux: false).map((r) => r.toJson()).toList();
+    expect(desk, hasLength(2));
+    expect(desk[0]['action'], 'block');
+    expect(desk[0]['enabled'], true);
+    expect((desk[0]['match'] as Map)['network'], 'udp');
+    expect((desk[0]['match'] as Map)['port'], [443]);
+    expect(desk[0].containsKey('tls_spoof'), false, reason: 'для block обход не задаётся');
+    expect(desk[1]['action'], 'direct');
+    expect(desk[1]['enabled'], true);
+    expect(desk[1]['tls_spoof'], 'www.cloudflare.com');
+    expect(desk[1].containsKey('tls_record_fragment'), false);
+    expect(desk[1].containsKey('desync'), false, reason: 'на Windows способ desync не проверен, остаётся подмена SNI');
+    expect((desk[1]['match'] as Map)['domain_suffix'], contains('googlevideo.com'));
+    final lin = dpiBypassRules(android: false, linux: true).map((r) => r.toJson()).toList();
+    expect(lin[1]['desync'], {'profile': 'auto'}, reason: 'на Linux вместо подмены SNI движок desync');
+    expect(lin[1].containsKey('tls_spoof'), false, reason: 'desync несовместим с подменой SNI');
+    expect(lin[1].containsKey('tls_record_fragment'), false);
+    expect(lin[0].containsKey('desync'), false);
+    final droid = dpiBypassRules(android: true).map((r) => r.toJson()).toList();
+    expect(droid[1].containsKey('tls_spoof'), false, reason: 'подмена SNI на Android недоступна');
+    expect(droid[1]['tls_record_fragment'], true);
+    expect(droid[1].containsKey('desync'), false, reason: 'на Android desync не проверен');
+    expect(dpiBypassRules(android: true, linux: true)[1].desync, isNull, reason: 'Android не Linux');
+    // способ, выбранный пользователем, перекрывает платформенный; несовместимые приёмы не ставятся вместе
+    for (final (method, key) in [('desync', 'desync'), ('spoof', 'tls_spoof'), ('fragment', 'tls_record_fragment')]) {
+      final j = dpiBypassRules(android: false, linux: false, method: method)[1].toJson();
+      expect([for (final k in ['desync', 'tls_spoof', 'tls_record_fragment']) if (j.containsKey(k)) k], [key], reason: 'способ $method');
+    }
+    final p = rulePresets.firstWhere((p) => p.title == 'Обход DPI без VPN');
+    expect(p.first, true, reason: 'выше общего правила «YouTube через VPN»');
+    for (final r in p.rules()) {
+      expect(r.title, startsWith(p.title));
+    }
+    final m = AppModel(FakeApi());
+    m.addRule(RouteRuleDto(title: 'старое', match: RouteMatch(domainSuffix: ['a.org'])));
+    m.addRulesFirst(p.rules());
+    expect(m.rules.first.title, startsWith('Обход DPI без VPN'));
+    expect(m.rules.last.title, 'старое');
+    m.dispose();
+  });
+
+  test('desync правила не теряется при копировании и правке в интерфейсе', () {
+    final r = RouteRuleDto.fromJson({
+      'id': 'd1',
+      'action': 'direct',
+      'match': {'domain_suffix': ['example.org']},
+      'desync': {'profile': 'custom', 'split': ['2', 'midsld'], 'disorder': true, 'fake_ttl': 4},
+    });
+    expect(r.desync?['profile'], 'custom');
+    final c = r.copy();
+    expect(c.desync?['split'], ['2', 'midsld']);
+    expect(c.desync?['disorder'], true);
+    expect(c.toJson()['desync'], isA<Map>());
+    c.action = 'block';
+    expect(c.toJson().containsKey('desync'), false, reason: 'для block desync не задаётся');
+    expect(RouteRuleDto().toJson().containsKey('desync'), false);
   });
 
   test('шаблоны правил корректны', () {

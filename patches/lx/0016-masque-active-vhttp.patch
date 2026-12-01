@@ -1,0 +1,66 @@
+diff --git a/protocol/masque/active_vhttp_lx.go b/protocol/masque/active_vhttp_lx.go
+new file mode 100644
+index 0000000..3309005
+--- /dev/null
++++ b/protocol/masque/active_vhttp_lx.go
+@@ -0,0 +1,16 @@
++package masque
++
++// lx: the HTTP version the live tunnel actually runs on. With `vhttp: auto` the
++// outbound tries h3 and falls back to h2, and nothing outside it could tell
++// which leg won; a host that shows the transport (Brod) asks here.
++
++// ActiveVHTTP returns "h3" or "h2" for the live tunnel, or "" when no tunnel is
++// up (nothing dialled yet, or the last one was torn down).
++func (o *Outbound) ActiveVHTTP() string {
++	o.stateMu.Lock()
++	defer o.stateMu.Unlock()
++	if o.sess == nil {
++		return ""
++	}
++	return o.sess.vhttp
++}
+diff --git a/protocol/masque/active_vhttp_lx_test.go b/protocol/masque/active_vhttp_lx_test.go
+new file mode 100644
+index 0000000..49f9271
+--- /dev/null
++++ b/protocol/masque/active_vhttp_lx_test.go
+@@ -0,0 +1,18 @@
++package masque
++
++import "testing"
++
++func TestActiveVHTTP(t *testing.T) {
++	o := &Outbound{}
++	if got := o.ActiveVHTTP(); got != "" {
++		t.Fatalf("no tunnel: %q", got)
++	}
++	o.sess = &session{vhttp: "h2"}
++	if got := o.ActiveVHTTP(); got != "h2" {
++		t.Fatalf("live h2 tunnel: %q", got)
++	}
++	o.sess = nil
++	if got := o.ActiveVHTTP(); got != "" {
++		t.Fatalf("torn down: %q", got)
++	}
++}
+diff --git a/protocol/masque/outbound.go b/protocol/masque/outbound.go
+index ac01d30..73ffb34 100644
+--- a/protocol/masque/outbound.go
++++ b/protocol/masque/outbound.go
+@@ -162,6 +162,7 @@ type session struct {
+ 	activity atomic.Int64
+ 	teardown sync.Once
+ 	opened   time.Time // lx: SPEC 139 — the age of a reused tunnel
++	vhttp    string    // lx: the leg the tunnel runs on ("h3" or "h2"), for ActiveVHTTP
+ }
+ 
+ func (s *session) markActivity(now int64) { s.activity.Store(now) }
+@@ -533,6 +534,7 @@ func (o *Outbound) ensureSession(ctx context.Context) (*session, error) {
+ 		ctx:    sessCtx,
+ 		cancel: cancel,
+ 		opened: time.Now(), // lx: SPEC 139
++		vhttp:  network,    // lx: ActiveVHTTP
+ 	}
+ 	s.markActivity(time.Now().UnixNano())
+ 	o.stateMu.Lock()

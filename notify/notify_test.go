@@ -332,3 +332,25 @@ func TestChainHopNotification(t *testing.T) {
 		t.Fatalf("уведомление: %d %+v", fs.count(), fs.last())
 	}
 }
+
+func TestNodeChangedNotifications(t *testing.T) {
+	c, fs, p := setup(t)
+	active := node(t, c, "active")
+	_ = c.Connect(active, "user")
+	p.Handle(store.Event{Kind: core.EvNodeChanged, Node: active, Detail: detail(map[string]any{"change": "gone"})})
+	if n := fs.last(); !strings.Contains(n.Summary, "пропал") || !strings.Contains(n.Body, "active.example") || n.Timeout < 0 {
+		t.Fatalf("пропажа узла: %+v", n)
+	}
+	p.Handle(store.Event{Kind: core.EvNodeChanged, Node: active, Detail: detail(map[string]any{"change": "params"})})
+	if n := fs.last(); !strings.Contains(n.Summary, "Параметры") || !strings.Contains(n.Body, "переподключается") {
+		t.Fatalf("смена параметров: %+v", n)
+	}
+	if err := c.SetSetting(core.SetNotifyLevel, "off", "user"); err != nil {
+		t.Fatal(err)
+	}
+	before := fs.count()
+	p.Handle(store.Event{Kind: core.EvNodeChanged, Node: active, Detail: detail(map[string]any{"change": "gone"})})
+	if fs.count() != before {
+		t.Fatal("уровень off не отключил уведомление")
+	}
+}

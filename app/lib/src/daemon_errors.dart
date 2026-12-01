@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 /// Демона нет: файла сокета нет (ENOENT) или сокет остался от прошлого запуска, а слушателя нет (ECONNREFUSED: 111 в Linux, 10061 в Windows).
@@ -15,6 +16,10 @@ bool daemonAccessDenied(Object e) {
   final code = e is SocketException ? e.osError?.errorCode : (e as FileSystemException).osError?.errorCode;
   return code == 13 || code == 5 || code == 10013;
 }
+
+/// Кусок журнала демона как текст: журнал в UTF-8 (русские строки), а `String.fromCharCodes` читала каждый байт как Latin-1 и на экране «Демон не
+/// запущен» получались нечитаемые символы. Начало куска может резать многобайтный символ пополам, поэтому битые байты не ошибка.
+String decodeLogChunk(List<int> bytes) => utf8.decode(bytes, allowMalformed: true);
 
 /// Последние [n] непустых строк текста (для показа хвоста журнала демона).
 String tailLines(String text, [int n = 8]) {

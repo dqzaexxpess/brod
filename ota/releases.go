@@ -64,12 +64,19 @@ func VerifyAny(keys []ed25519.PublicKey, doc, sig []byte) error {
 const (
 	ReleasesFile    = "releases.json"
 	ReleasesSigFile = ReleasesFile + sigSuffix
-	MaxNotes        = 4000
-	MaxAssetBytes   = 512 << 20 // 512 МиБ: APK ~90 МБ, архивы десктопа не больше
+	// ReleasesTVFile — отдельный подписанный манифест для сборки Android TV (тот же формат и тот же ключ). Ключи android-tv-* НЕЛЬЗЯ класть в
+	// releases.json: установленные ранее клиенты отвергают документ целиком из-за незнакомой платформы и перестали бы обновляться.
+	ReleasesTVFile    = "releases-tv.json"
+	ReleasesTVSigFile = ReleasesTVFile + sigSuffix
+	MaxNotes          = 4000
+	MaxAssetBytes     = 512 << 20 // 512 МиБ: APK ~90 МБ, архивы десктопа не больше
 )
 
 // Platforms — допустимые ключи платформ в манифесте.
-var Platforms = []string{"android-arm64", "linux-amd64", "windows-amd64"}
+var Platforms = []string{"android-arm64", "android-tv-arm64", "linux-amd64", "windows-amd64"}
+
+// IsTVPlatform — ключ платформы ТВ-сборки (android-tv-*): она берёт файлы только из манифеста releases-tv.json и только свой ключ.
+func IsTVPlatform(p string) bool { return strings.HasPrefix(p, "android-tv-") }
 
 // Asset — файл релиза для платформы.
 type Asset struct {
@@ -130,7 +137,10 @@ func ParseReleasesWith(doc []byte, loopback bool) (*ReleasesDoc, error) {
 	}
 	for p, a := range d.Release.Assets {
 		if !known[p] {
-			return nil, fmt.Errorf("неизвестная платформа %q", p)
+			// задел на будущее: платформа, которой этот клиент не знает, пропускается, а не отвергает весь документ (прежние клиенты
+			// были строже и отвергали; поэтому новые ключи платформ всё равно нужно выпускать отдельным документом, как releases-tv.json)
+			delete(d.Release.Assets, p)
+			continue
 		}
 		if err := checkURL(a.URL, true, loopback); err != nil {
 			return nil, fmt.Errorf("%s: адрес: %w", p, err)
@@ -144,6 +154,9 @@ func ParseReleasesWith(doc []byte, loopback bool) (*ReleasesDoc, error) {
 		if a.Size <= 0 || a.Size > MaxAssetBytes {
 			return nil, fmt.Errorf("%s: размер %d вне допустимого (1…%d)", p, a.Size, MaxAssetBytes)
 		}
+	}
+	if len(d.Release.Assets) == 0 {
+		return nil, errors.New("в релизе нет файлов для известных платформ")
 	}
 	return &d, nil
 }

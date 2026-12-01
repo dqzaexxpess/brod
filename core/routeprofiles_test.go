@@ -227,3 +227,61 @@ func TestBackupCarriesProfiles(t *testing.T) {
 		t.Fatalf("негодный профиль: %+v, %v", rep, err)
 	}
 }
+
+// Выключенное правило остаётся выключенным при обмене ссылкой, копии и смене профиля (поле enabled есть у правила с первых версий).
+func TestDisabledRuleSurvivesShareBackupAndProfileSwitch(t *testing.T) {
+	c := newCore(t, t.TempDir())
+	off := simpleRule("off.example", ActionBlock)
+	off.Enabled = false
+	putRules(t, c, simpleRule("on.example", ActionDirect), off)
+	enabledOf := func(cc *Core) []bool {
+		rs, err := cc.RouteRules()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []bool
+		for _, r := range rs {
+			out = append(out, r.Enabled)
+		}
+		return out
+	}
+	want := func(got []bool, what string) {
+		t.Helper()
+		if len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("%s: enabled = %v, ожидалось [true false]", what, got)
+		}
+	}
+	want(enabledOf(c), "после сохранения")
+
+	link, err := c.ShareRouteProfile("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := c.ImportRouteProfile(link, "Копия", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ActivateRouteProfile(p.ID, "user"); err != nil {
+		t.Fatal(err)
+	}
+	want(enabledOf(c), "после импорта по ссылке и переключения профиля")
+	if err := c.ActivateRouteProfile("main", "user"); err != nil {
+		t.Fatal(err)
+	}
+	want(enabledOf(c), "после возврата в основной профиль")
+
+	b, err := c.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	c2 := newCore(t, t.TempDir())
+	defer c2.Close()
+	if _, err := c2.ImportBackup(b, "user"); err != nil {
+		t.Fatal(err)
+	}
+	want(enabledOf(c2), "после восстановления из копии")
+	if len(b.Profiles) != 1 || len(b.Profiles[0].Rules) != 2 || !b.Profiles[0].Rules[0].Enabled || b.Profiles[0].Rules[1].Enabled {
+		t.Fatalf("правила неактивного профиля в копии: %+v", b.Profiles)
+	}
+}

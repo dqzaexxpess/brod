@@ -23,6 +23,7 @@ const (
 	EvTargetSwitch  = "target-switch"  // узел цели сменился
 	EvTargetDegrade = "target-degraded"
 	EvTargetOK      = "target-recovered"
+	EvNodeChanged   = "node-changed" // выбранный узел изменился или пропал после обновления подписки
 	EvNode          = "node"         // действия над узлом (избранное, закрепление)
 	EvSource        = "source"       // изменения источников
 	EvChainHop      = "chain-hop"    // звено активной цепочки не отвечает

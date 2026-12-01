@@ -258,8 +258,69 @@ class ViaStateDto {
   final int candidates;
 }
 
+/// Правило выше сработавшего, условия которого по запросу определить нельзя (`POST /v1/route-rules/test`).
+class RuleTestDepDto {
+  const RuleTestDepDto({required this.no, this.title = '', this.needs = const []});
+
+  final int no;
+  final String title;
+  final List<String> needs; // port, network, process, source, protocol, wifi, address, name
+
+  factory RuleTestDepDto.fromJson(Map<String, dynamic> j) =>
+      RuleTestDepDto(no: (j['no'] as num?)?.toInt() ?? 0, title: (j['title'] as String?) ?? '', needs: [for (final e in (j['needs'] as List? ?? const [])) '$e']);
+}
+
+/// Ответ «проверить правило»: какое правило и какой выход сработают для домена, IP или процесса.
+class RuleTestDto {
+  const RuleTestDto({
+    required this.kind,
+    this.host = '',
+    this.process = '',
+    this.layer = 'final',
+    this.ruleNo = 0,
+    this.ruleTitle = '',
+    this.ruleText = '',
+    this.action = 'direct',
+    this.exit = '',
+    this.exitLabel = '',
+    this.note = '',
+    this.engine = '',
+    this.depends = const [],
+  });
+
+  final String kind; // domain | ip | process
+  final String host;
+  final String process;
+  final String layer; // user | builtin | final
+  final int ruleNo; // номер правила пользователя в списке (с 1), 0 — не правило пользователя
+  final String ruleTitle;
+  final String ruleText; // условия от движка
+  final String action; // proxy | direct | block
+  final String exit;
+  final String exitLabel;
+  final String note;
+  final String engine; // live | temp
+  final List<RuleTestDepDto> depends;
+
+  factory RuleTestDto.fromJson(Map<String, dynamic> j) => RuleTestDto(
+        kind: (j['kind'] as String?) ?? '',
+        host: (j['host'] as String?) ?? '',
+        process: (j['process'] as String?) ?? '',
+        layer: (j['layer'] as String?) ?? 'final',
+        ruleNo: (j['rule_no'] as num?)?.toInt() ?? 0,
+        ruleTitle: (j['rule_title'] as String?) ?? '',
+        ruleText: (j['rule_text'] as String?) ?? '',
+        action: (j['action'] as String?) ?? 'direct',
+        exit: (j['exit'] as String?) ?? '',
+        exitLabel: (j['exit_label'] as String?) ?? '',
+        note: (j['note'] as String?) ?? '',
+        engine: (j['engine'] as String?) ?? '',
+        depends: [for (final e in (j['depends'] as List? ?? const [])) RuleTestDepDto.fromJson(e as Map<String, dynamic>)],
+      );
+}
+
 class RouteRuleDto {
-  RouteRuleDto({this.id = '', this.title = '', this.enabled = true, this.action = 'proxy', RouteMatch? match, this.via, this.blockMethod = '', this.tlsFragment = false, this.tlsRecordFragment = false, this.tlsSpoof = '', this.tlsSpoofMethod = ''}) : match = match ?? RouteMatch();
+  RouteRuleDto({this.id = '', this.title = '', this.enabled = true, this.action = 'proxy', RouteMatch? match, this.via, this.blockMethod = '', this.tlsFragment = false, this.tlsRecordFragment = false, this.tlsSpoof = '', this.tlsSpoofMethod = '', this.desync}) : match = match ?? RouteMatch();
 
   String id;
   String title;
@@ -269,6 +330,7 @@ class RouteRuleDto {
   RouteViaDto? via; // только при action = proxy
   String blockMethod; // только при block: '' (отказ клиенту) | drop (молча отбросить)
   bool tlsFragment, tlsRecordFragment; // дробление TLS ClientHello (обход DPI), для proxy и direct
+  Map<String, dynamic>? desync; // движок desync (core/desync.go): {profile: off|auto|custom, preset, split, disorder, fooling, ...}; хранится как есть, чтобы правка правила в интерфейсе не стирала поля, заданные через brodctl
   String tlsSpoof, tlsSpoofMethod; // подмена SNI (Linux и Windows): имя сайта для ложного ClientHello и способ порчи пакета ('' — по умолчанию)
 
   factory RouteRuleDto.fromJson(Map<String, dynamic> j) => RouteRuleDto(
@@ -283,6 +345,7 @@ class RouteRuleDto {
         tlsRecordFragment: j['tls_record_fragment'] == true,
         tlsSpoof: (j['tls_spoof'] as String?) ?? '',
         tlsSpoofMethod: (j['tls_spoof_method'] as String?) ?? '',
+        desync: j['desync'] is Map<String, dynamic> ? Map<String, dynamic>.from(j['desync'] as Map<String, dynamic>) : null,
       );
 
   Map<String, dynamic> toJson() => {
@@ -297,6 +360,7 @@ class RouteRuleDto {
         if (tlsRecordFragment && action != 'block') 'tls_record_fragment': true,
         if (tlsSpoof.isNotEmpty && action != 'block') 'tls_spoof': tlsSpoof,
         if (tlsSpoof.isNotEmpty && tlsSpoofMethod.isNotEmpty && action != 'block') 'tls_spoof_method': tlsSpoofMethod,
+        if (desync != null && action != 'block') 'desync': desync,
       };
 
   RouteRuleDto copy() => RouteRuleDto.fromJson(toJson());
@@ -350,7 +414,7 @@ class RouteRulesDto {
 
 /// Источник подписки из `GET /v1/sources`.
 class SourceDto {
-  const SourceDto({required this.name, required this.host, required this.enabled, required this.userAdded, this.lastOk, this.lastError = '', this.lastCount = 0, this.title = '', this.usedBytes = 0, this.totalBytes = 0, this.expire, this.present = 0, this.checked = 0, this.alive = 0, this.rarely = false});
+  const SourceDto({required this.name, required this.host, required this.enabled, required this.userAdded, this.lastOk, this.lastError = '', this.lastCount = 0, this.title = '', this.usedBytes = 0, this.totalBytes = 0, this.expire, this.present = 0, this.checked = 0, this.alive = 0, this.rarely = false, this.userAgent = '', this.hwid = false, this.routeProfile = ''});
 
   final String name;
   final String host;
@@ -365,6 +429,9 @@ class SourceDto {
   final DateTime? expire; // когда подписка истекает
   final int present, checked, alive; // отдача за неделю: узлов в источнике, проверено, ответило хотя бы раз
   final bool rarely; // за неделю ни один узел не ответил: автоматически обновляется не чаще раза в сутки
+  final String userAgent; // свой User-Agent загрузки (пусто — стандартный; старый демон поля не присылает)
+  final bool hwid; // отправляется ли HWID устройства (само значение демон не отдаёт)
+  final String routeProfile; // id профиля маршрутизации, привязанного к источнику (пусто — нет; старый демон поля не присылает)
 
   factory SourceDto.fromJson(Map<String, dynamic> j) => SourceDto(
         name: (j['name'] as String?) ?? '',
@@ -382,6 +449,26 @@ class SourceDto {
         checked: (j['checked'] as num?)?.toInt() ?? 0,
         alive: (j['alive'] as num?)?.toInt() ?? 0,
         rarely: j['rarely'] == true,
+        userAgent: (j['user_agent'] as String?) ?? '',
+        hwid: j['hwid'] == true,
+        routeProfile: (j['route_profile'] as String?) ?? '',
+      );
+}
+
+/// Профиль маршрутизации, который прислала подписка (`GET /v1/route-offers`): ждёт решения владельца, сам ничего не включает.
+class RouteOfferDto {
+  const RouteOfferDto({required this.source, required this.name, this.rules = const [], this.notes = const []});
+
+  final String source;
+  final String name;
+  final List<RouteRuleDto> rules;
+  final List<String> notes; // что из чужого формата не перенесено
+
+  factory RouteOfferDto.fromJson(Map<String, dynamic> j) => RouteOfferDto(
+        source: (j['source'] as String?) ?? '',
+        name: (j['name'] as String?) ?? '',
+        rules: [for (final e in (j['rules'] as List? ?? const [])) RouteRuleDto.fromJson(e as Map<String, dynamic>)],
+        notes: [for (final e in (j['notes'] as List? ?? const [])) '$e'],
       );
 }
 
@@ -488,6 +575,10 @@ class ConnDto {
     this.down = 0,
     required this.started,
     this.closed,
+    this.ruleLayer = '',
+    this.ruleNo = 0,
+    this.ruleTitle = '',
+    this.ruleText = '',
   });
 
   final String id;
@@ -503,8 +594,19 @@ class ConnDto {
   final int down;
   final DateTime started;
   final DateTime? closed;
+  final String ruleLayer; // user | builtin | '' (правило не запомнено: итог режима или вход приложения)
+  final int ruleNo; // номер правила пользователя в списке (с 1)
+  final String ruleTitle;
+  final String ruleText; // условия правила от движка
 
   bool get open => closed == null;
+
+  /// Сработавшее правило для людей; пусто, если демон его не сообщил (старый демон, вход приложения, итог режима).
+  String get ruleLabel => switch (ruleLayer) {
+        'user' => 'правило №$ruleNo${ruleTitle.isEmpty ? '' : ' «$ruleTitle»'}',
+        'builtin' => 'встроенное правило или список',
+        _ => '',
+      };
 
   factory ConnDto.fromJson(Map<String, dynamic> j) => ConnDto(
         id: (j['id'] as String?) ?? '',
@@ -520,6 +622,10 @@ class ConnDto {
         down: (j['down'] as num?)?.toInt() ?? 0,
         started: DateTime.tryParse((j['started'] as String?) ?? '') ?? DateTime.now(),
         closed: j['closed'] is String ? DateTime.tryParse(j['closed'] as String) : null,
+        ruleLayer: (j['rule_layer'] as String?) ?? '',
+        ruleNo: (j['rule_no'] as num?)?.toInt() ?? 0,
+        ruleTitle: (j['rule_title'] as String?) ?? '',
+        ruleText: (j['rule_text'] as String?) ?? '',
       );
 }
 
@@ -557,6 +663,223 @@ class DayTrafficDto {
 
   int get total => up + down;
   int get vpnTotal => vpnUp + vpnDown;
+}
+
+/// Трафик одной программы (`GET /v1/traffic/apps`); пустое имя — движок процесс не определил.
+class AppUsageDto {
+  const AppUsageDto(this.app, this.up, this.down);
+
+  final String app;
+  final int up;
+  final int down;
+
+  int get total => up + down;
+}
+
+/// Статистика трафика по программам: топ за сегодня и за `days` дней. Учёт по умолчанию выключен, данные только локальные.
+class AppTrafficDto {
+  const AppTrafficDto({this.enabled = false, this.keepDays = 30, this.days = 7, this.today = const [], this.range = const []});
+
+  final bool enabled;
+  final int keepDays;
+  final int days;
+  final List<AppUsageDto> today;
+  final List<AppUsageDto> range;
+
+  static List<AppUsageDto> _list(Object? v) => [
+        for (final e in (v as List?) ?? const [])
+          AppUsageDto((e['app'] as String?) ?? '', (e['up'] as num?)?.toInt() ?? 0, (e['down'] as num?)?.toInt() ?? 0),
+      ];
+
+  factory AppTrafficDto.fromJson(Map<String, dynamic> j) => AppTrafficDto(
+        enabled: j['enabled'] == true,
+        keepDays: (j['keep_days'] as num?)?.toInt() ?? 30,
+        days: (j['days'] as num?)?.toInt() ?? 7,
+        today: _list(j['today']),
+        range: _list(j['range']),
+      );
+}
+
+/// Итог проверки одного сервиса через текущий выход. status: available | limited | unavailable | unknown.
+class ServiceResultDto {
+  const ServiceResultDto({required this.id, required this.name, required this.status, this.detail = '', this.region = ''});
+
+  final String id;
+  final String name;
+  final String status;
+  final String detail;
+  final String region;
+
+  factory ServiceResultDto.fromJson(Map<String, dynamic> j) => ServiceResultDto(
+        id: (j['id'] as String?) ?? '',
+        name: (j['name'] as String?) ?? '',
+        status: (j['status'] as String?) ?? 'unknown',
+        detail: (j['detail'] as String?) ?? '',
+        region: (j['region'] as String?) ?? '',
+      );
+}
+
+/// Строка таблицы замера QUIC Opener (`POST /v1/quic/test`): один вариант приманки по всем проверенным узлам.
+class QuicTestRowDto {
+  const QuicTestRowDto({required this.variant, this.result = 'skipped', this.tries = 0, this.ok = 0, this.nodes = 0, this.nodesOk = 0, this.medianMs = 0, this.reason = ''});
+
+  final String variant; // режим[:cN][:lN][:tN], например on_v2:c3
+  final String result; // works | partial | fails | skipped
+  final int tries;
+  final int ok;
+  final int nodes;
+  final int nodesOk;
+  final int medianMs; // медиана времени успешных попыток, мс; 0 — успехов не было
+  final String reason; // класс последнего отказа (timeout, tls/handshake…)
+
+  factory QuicTestRowDto.fromJson(Map<String, dynamic> j) => QuicTestRowDto(
+        variant: (j['variant'] as String?) ?? '',
+        result: (j['result'] as String?) ?? 'skipped',
+        tries: (j['tries'] as num?)?.toInt() ?? 0,
+        ok: (j['ok'] as num?)?.toInt() ?? 0,
+        nodes: (j['nodes'] as num?)?.toInt() ?? 0,
+        nodesOk: (j['nodes_ok'] as num?)?.toInt() ?? 0,
+        medianMs: (j['median_ms'] as num?)?.toInt() ?? 0,
+        reason: (j['class'] as String?) ?? '',
+      );
+}
+
+/// Итог замера QUIC Opener: таблица, лучший вариант (пусто — применять нечего), пояснение и замечания.
+class QuicTestDto {
+  const QuicTestDto({this.rows = const [], this.best = '', this.verdict = '', this.notes = const [], this.nodeCount = 0});
+
+  final List<QuicTestRowDto> rows;
+  final String best;
+  final String verdict;
+  final List<String> notes;
+  final int nodeCount;
+
+  factory QuicTestDto.fromJson(Map<String, dynamic> j) => QuicTestDto(
+        rows: [for (final e in (j['rows'] as List?) ?? const []) QuicTestRowDto.fromJson((e as Map).cast<String, dynamic>())],
+        best: (j['best'] as String?) ?? '',
+        verdict: (j['verdict'] as String?) ?? '',
+        notes: [for (final n in (j['notes'] as List?) ?? const []) '$n'],
+        nodeCount: ((j['nodes'] as List?) ?? const []).length,
+      );
+}
+
+/// Итог пробы одного домена при автоподборе desync.
+class DesyncDomainDto {
+  const DesyncDomainDto({required this.domain, this.ok = false, this.ms = 0, this.error = ''});
+
+  final String domain;
+  final bool ok;
+  final int ms;
+  final String error;
+
+  factory DesyncDomainDto.fromJson(Map<String, dynamic> j) =>
+      DesyncDomainDto(domain: (j['domain'] as String?) ?? '', ok: j['ok'] == true, ms: (j['ms'] as num?)?.toInt() ?? 0, error: (j['error'] as String?) ?? '');
+}
+
+/// Итог одного набора автоподбора desync: сколько тестовых доменов открылось и что записать в правило ([rule] — поле `desync` как в [RouteRuleDto]).
+class DesyncPickItemDto {
+  const DesyncPickItemDto({required this.name, this.title = '', this.rule, this.ok = 0, this.total = 0, this.avgMs = 0, this.domains = const []});
+
+  final String name;
+  final String title;
+  final Map<String, dynamic>? rule; // null у контроля «без обхода»
+  final int ok;
+  final int total;
+  final int avgMs;
+  final List<DesyncDomainDto> domains;
+
+  factory DesyncPickItemDto.fromJson(Map<String, dynamic> j) => DesyncPickItemDto(
+        name: (j['name'] as String?) ?? '',
+        title: (j['title'] as String?) ?? '',
+        rule: j['rule'] is Map ? Map<String, dynamic>.from(j['rule'] as Map) : null,
+        ok: (j['ok'] as num?)?.toInt() ?? 0,
+        total: (j['total'] as num?)?.toInt() ?? 0,
+        avgMs: (j['avg_ms'] as num?)?.toInt() ?? 0,
+        domains: [for (final d in (j['domains'] as List?) ?? const []) DesyncDomainDto.fromJson(d as Map<String, dynamic>)],
+      );
+}
+
+/// Ответ автоподбора desync (`POST /v1/desync/pick`): контроль без обхода, лучшие наборы по убыванию и победитель.
+class DesyncPickDto {
+  const DesyncPickDto({this.domains = const [], this.baseline, this.results = const [], this.best, this.applied = false, this.ruleId = '', this.note = ''});
+
+  final List<String> domains;
+  final DesyncPickItemDto? baseline;
+  final List<DesyncPickItemDto> results;
+  final DesyncPickItemDto? best; // null — обход ничего не добавил к тому, что открывается без него
+  final bool applied; // победитель записан демоном в правило шаблона (только при apply)
+  final String ruleId;
+  final String note;
+
+  factory DesyncPickDto.fromJson(Map<String, dynamic> j) {
+    final p = (j['pick'] as Map?)?.cast<String, dynamic>() ?? j;
+    return DesyncPickDto(
+      domains: [for (final d in (p['domains'] as List?) ?? const []) '$d'],
+      baseline: p['baseline'] is Map ? DesyncPickItemDto.fromJson((p['baseline'] as Map).cast<String, dynamic>()) : null,
+      results: [for (final r in (p['results'] as List?) ?? const []) DesyncPickItemDto.fromJson(r as Map<String, dynamic>)],
+      best: p['best'] is Map ? DesyncPickItemDto.fromJson((p['best'] as Map).cast<String, dynamic>()) : null,
+      applied: p['applied'] == true,
+      ruleId: (p['rule_id'] as String?) ?? '',
+      note: (p['note'] as String?) ?? '',
+    );
+  }
+}
+
+/// Проверка сервисов через активный выход (`POST /v1/service-check`): тип адреса и статусы сервисов. Эвристика, см. [note].
+class ServiceReportDto {
+  const ServiceReportDto({this.ip = '', this.country = '', this.ipKind = 'unknown', this.ipFlags = const [], this.ipDetail = '', this.services = const [], this.note = ''});
+
+  final String ip;
+  final String country;
+  final String ipKind; // datacenter | residential | mobile | business | unknown
+  final List<String> ipFlags; // vpn | proxy | tor
+  final String ipDetail;
+  final List<ServiceResultDto> services;
+  final String note;
+
+  factory ServiceReportDto.fromJson(Map<String, dynamic> j) {
+    final t = (j['ip_type'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{};
+    return ServiceReportDto(
+      ip: (j['ip'] as String?) ?? '',
+      country: (j['country'] as String?) ?? '',
+      ipKind: (t['kind'] as String?) ?? 'unknown',
+      ipFlags: [for (final f in (t['flags'] as List?) ?? const []) '$f'],
+      ipDetail: (t['detail'] as String?) ?? '',
+      services: [for (final e in (j['services'] as List?) ?? const []) ServiceResultDto.fromJson((e as Map).cast<String, dynamic>())],
+      note: (j['note'] as String?) ?? '',
+    );
+  }
+}
+
+/// Настройки WebDAV для копии (`GET /v1/webdav`); пароль демон не отдаёт, только признак.
+class WebDavDto {
+  const WebDavDto({this.url = '', this.user = '', this.hasPassword = false, this.insecure = false, this.hasPassphrase = false});
+
+  final String url;
+  final String user;
+  final bool hasPassword;
+  final bool insecure; // адрес http и копия не шифруется: секреты пойдут открытым текстом
+  final bool hasPassphrase; // копия шифруется парольной фразой перед отправкой (фраза хранится в демоне, наружу не отдаётся)
+
+  bool get configured => url.isNotEmpty;
+
+  factory WebDavDto.fromJson(Map<String, dynamic> j) =>
+      WebDavDto(url: (j['url'] as String?) ?? '', user: (j['user'] as String?) ?? '', hasPassword: j['has_password'] == true, insecure: j['insecure'] == true, hasPassphrase: j['has_passphrase'] == true);
+}
+
+/// Копия на сервере WebDAV.
+class WebDavRemoteDto {
+  const WebDavRemoteDto({this.exists = false, this.size = 0, this.modified});
+
+  final bool exists;
+  final int size;
+  final DateTime? modified;
+
+  factory WebDavRemoteDto.fromJson(Map<String, dynamic> j) => WebDavRemoteDto(
+        exists: j['exists'] == true,
+        size: (j['size'] as num?)?.toInt() ?? 0,
+        modified: j['modified'] is num ? DateTime.fromMillisecondsSinceEpoch((j['modified'] as num).toInt() * 1000) : null,
+      );
 }
 
 /// Вывод диагностики.
@@ -966,7 +1289,7 @@ class UpdateBrief {
 }
 
 class DaemonStatus {
-  const DaemonStatus({required this.version, required this.nodes, required this.present, required this.degraded, this.active, this.warpEnabled = false, this.warpDownMin = 0, this.activity = const Activity(), this.update, this.netMode = '', this.vpn});
+  const DaemonStatus({required this.version, required this.nodes, required this.present, required this.degraded, this.active, this.warpEnabled = false, this.warpDownMin = 0, this.activity = const Activity(), this.update, this.netMode = '', this.vpn, this.windowsService = true});
 
   final String version;
   final int nodes;
@@ -978,12 +1301,16 @@ class DaemonStatus {
   final Activity activity;
   final UpdateBrief? update; // есть новая версия
   final String netMode; // режим мобильной сети: open, whitelist, offline; пусто — не определён
+  /// Демон работает службой Windows. false: обычный процесс пользователя (запуск из распакованного zip без установки),
+  /// туннель поднимется, но брандмауэр может блокировать трафик. Старый демон поля не присылает; на Linux и Android true.
+  final bool windowsService;
   final VpnState? vpn; // состояние VPN из того же ответа (старый демон не присылает); в сравнение не входит, его сравнивает опрос сам
 
   @override
   bool operator ==(Object other) =>
       other is DaemonStatus &&
       other.netMode == netMode &&
+      other.windowsService == windowsService &&
       other.update == update &&
       other.version == version &&
       other.nodes == nodes &&
@@ -995,7 +1322,7 @@ class DaemonStatus {
       other.activity == activity;
 
   @override
-  int get hashCode => Object.hash(version, nodes, present, degraded, active, warpEnabled, warpDownMin, activity, update, netMode);
+  int get hashCode => Object.hash(version, nodes, present, degraded, active, warpEnabled, warpDownMin, activity, update, netMode, windowsService);
 
   factory DaemonStatus.fromJson(Map<String, dynamic> j) {
     final a = j['active'];
@@ -1009,6 +1336,7 @@ class DaemonStatus {
       warpEnabled: w is Map && w['enabled'] == true,
       warpDownMin: w is Map ? (w['down_min'] as num?)?.toInt() ?? 0 : 0,
       netMode: (j['net_mode'] as String?) ?? '',
+      windowsService: j['windows_service'] != false,
       vpn: j['vpn'] is Map<String, dynamic> ? VpnState.fromJson(j['vpn'] as Map<String, dynamic>) : null,
       activity: Activity.fromJson(j['activity']),
       update: j['update'] is Map && (j['update'] as Map)['available'] == true
@@ -1084,9 +1412,123 @@ class WarpProfileDto {
   int get hashCode => Object.hash(endpoint, port, mask, mtu);
 }
 
+/// Проба MASQUE: итог и параметры, с которыми она шла. Фактическую версию HTTP (h3 или h2 при auto) движок не отдаёт: её показывает только подбор.
+class WarpMasqueProbeDto {
+  const WarpMasqueProbeDto({this.ok = false, this.latencyMs = 0, this.cls = '', this.detail = '', this.vhttp = 'auto', this.sni = '', this.host = '', this.port = 0, this.at});
+
+  final bool ok;
+  final int latencyMs;
+  final String cls;
+  final String detail;
+  final String vhttp; // auto | h3 | h2
+  final String sni; // пусто: умолчание движка
+  final String host;
+  final int port;
+  final DateTime? at;
+
+  /// Ответ POST /v1/warp/masque/probe (плоский) и поле last_probe состояния (результат вложен в result).
+  factory WarpMasqueProbeDto.fromJson(Map<String, dynamic> j) {
+    final r = j['result'] is Map<String, dynamic> ? j['result'] as Map<String, dynamic> : j;
+    return WarpMasqueProbeDto(
+      ok: r['ok'] == true,
+      latencyMs: (r['latency_ms'] as num?)?.toInt() ?? 0,
+      cls: (r['class'] as String?) ?? '',
+      detail: (r['detail'] as String?) ?? '',
+      vhttp: (j['vhttp'] as String?) ?? 'auto',
+      sni: (j['sni'] as String?) ?? '',
+      host: (j['host'] as String?) ?? '',
+      port: (j['port'] as num?)?.toInt() ?? 0,
+      at: DateTime.tryParse((j['at'] as String?) ?? '')?.toLocal(),
+    );
+  }
+}
+
+/// Одно сочетание эндпоинт × SNI × версия HTTP из подбора MASQUE.
+class WarpMasqueCandidateDto {
+  const WarpMasqueCandidateDto({required this.host, this.sni = '', this.vhttp = '', this.ok = false, this.latencyMs = 0, this.cls = ''});
+
+  final String host;
+  final String sni;
+  final String vhttp;
+  final bool ok;
+  final int latencyMs;
+  final String cls;
+
+  factory WarpMasqueCandidateDto.fromJson(Map<String, dynamic> j) => WarpMasqueCandidateDto(
+        host: (j['host'] as String?) ?? '',
+        sni: (j['sni'] as String?) ?? '',
+        vhttp: (j['vhttp'] as String?) ?? '',
+        ok: j['ok'] == true,
+        latencyMs: (j['latency_ms'] as num?)?.toInt() ?? 0,
+        cls: (j['class'] as String?) ?? '',
+      );
+}
+
+/// Итог подбора MASQUE: кандидаты по качеству (рабочие первыми), что из h3 и h2 вообще работает, и что записано в настройки.
+class WarpMasquePickDto {
+  const WarpMasquePickDto({this.candidates = const [], this.applied = false, this.h3Ok = false, this.h2Ok = false, this.settings = const {}});
+
+  final List<WarpMasqueCandidateDto> candidates;
+  final bool applied;
+  final bool h3Ok;
+  final bool h2Ok;
+  final Map<String, String> settings;
+
+  WarpMasqueCandidateDto? get best => candidates.isNotEmpty && candidates.first.ok ? candidates.first : null;
+  int get workingCount => candidates.where((c) => c.ok).length;
+
+  factory WarpMasquePickDto.fromJson(Map<String, dynamic> j) => WarpMasquePickDto(
+        candidates: [for (final x in (j['candidates'] as List? ?? const [])) WarpMasqueCandidateDto.fromJson(x as Map<String, dynamic>)],
+        applied: j['applied'] == true,
+        h3Ok: j['h3_ok'] == true,
+        h2Ok: j['h2_ok'] == true,
+        settings: {for (final e in ((j['settings'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
+      );
+}
+
+/// Блок MASQUE состояния WARP: зарегистрировано ли устройство, действующие параметры, последние проба и подбор.
+class WarpMasqueInfoDto {
+  const WarpMasqueInfoDto({this.registered = false, this.host = '', this.port = 0, this.vhttp = 'auto', this.sni = '', this.active = '', this.lastProbe, this.lastPick});
+
+  final bool registered;
+  final String host; // действующий адрес эндпоинта (настройка или аккаунт)
+  final int port;
+  final String vhttp; // настроенный режим: auto | h3 | h2
+  final String sni; // настроенный SNI; пусто: умолчание движка
+  final String active; // версия HTTP живого туннеля (h3 | h2); пусто: туннеля нет или движок без этих сведений
+  final WarpMasqueProbeDto? lastProbe;
+  final WarpMasquePickDto? lastPick;
+
+  factory WarpMasqueInfoDto.fromJson(Map<String, dynamic> j) => WarpMasqueInfoDto(
+        registered: j['registered'] == true,
+        host: (j['host'] as String?) ?? '',
+        port: (j['port'] as num?)?.toInt() ?? 0,
+        vhttp: (j['vhttp'] as String?) ?? 'auto',
+        sni: (j['sni'] as String?) ?? '',
+        active: (j['active_vhttp'] as String?) ?? '',
+        lastProbe: j['last_probe'] is Map<String, dynamic> ? WarpMasqueProbeDto.fromJson(j['last_probe'] as Map<String, dynamic>) : null,
+        lastPick: j['last_pick'] is Map<String, dynamic> ? WarpMasquePickDto.fromJson(j['last_pick'] as Map<String, dynamic>) : null,
+      );
+}
+
 /// Состояние окна «Cloudflare WARP».
 class WarpStateDto {
-  const WarpStateDto({this.enabled = false, this.auto = true, this.scanning = false, this.down = false, this.current, this.remembered, this.manual = const {}, this.addrV4 = ''});
+  const WarpStateDto({
+    this.enabled = false,
+    this.auto = true,
+    this.scanning = false,
+    this.down = false,
+    this.current,
+    this.remembered,
+    this.manual = const {},
+    this.autoProfile = false,
+    this.addrV4 = '',
+    this.transport = 'wireguard',
+    this.hasMasque = false,
+    this.hasWireGuard = true,
+    this.ownAwg = const {},
+    this.masque = const WarpMasqueInfoDto(),
+  });
 
   final bool enabled; // аккаунт настроен
   final bool auto; // профиль подбирается под сеть сам
@@ -1094,8 +1536,32 @@ class WarpStateDto {
   final bool down; // WARP не отвечает, цепочка временно отключена
   final WarpProfileDto? current;
   final WarpProfileDto? remembered; // профиль, запомненный для текущей сети
-  final Map<String, String> manual; // заданные вручную параметры (ключи warp.*)
+  final Map<String, String> manual; // значения настроек warp.* (ключи warp.*)
+  final bool autoProfile; // адрес, порт, маскировка и MTU в manual записала автоматика (подбор), а не пользователь
   final String addrV4;
+  final String transport; // wireguard | masque: что стоит под тегом «warp»
+  final bool hasMasque; // в аккаунте есть MASQUE-устройство
+  final bool hasWireGuard; // в аккаунте есть данные WireGuard
+  final Map<String, String> ownAwg; // свои параметры AmneziaWG из загруженного .conf или введённые руками (jc…i5), значения целиком: заменяют маскировку; пусто — не заданы
+  final WarpMasqueInfoDto masque;
+
+  bool get isMasque => transport == 'masque';
+
+  /// Режим встроенного выхода: wireguard (маска none), awg (AmneziaWG: своя или встроенная маска), masque.
+  String get mode {
+    if (isMasque) return 'masque';
+    if (ownAwg.isNotEmpty) return 'awg';
+    return (current?.mask ?? manual['warp.mask'] ?? '') == 'none' ? 'wireguard' : 'awg';
+  }
+
+  /// Краткая строка своих параметров: «Jc 4, S1 0, I1» (значения I1–I5 длинные, показывается только имя). Пусто, если своего профиля нет.
+  String get ownAwgLine {
+    const order = ['jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4', 'i1', 'i2', 'i3', 'i4', 'i5'];
+    return [
+      for (final k in order)
+        if (ownAwg.containsKey(k)) (k.startsWith('i') ? k.toUpperCase() : '${k[0].toUpperCase()}${k.substring(1)} ${ownAwg[k]}'),
+    ].join(', ');
+  }
 
   factory WarpStateDto.fromJson(Map<String, dynamic> j) => WarpStateDto(
         enabled: j['enabled'] == true,
@@ -1105,24 +1571,49 @@ class WarpStateDto {
         current: j['current'] is Map<String, dynamic> ? WarpProfileDto.fromJson(j['current'] as Map<String, dynamic>) : null,
         remembered: j['remembered'] is Map<String, dynamic> ? WarpProfileDto.fromJson(j['remembered'] as Map<String, dynamic>) : null,
         manual: {for (final e in ((j['manual'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
+        autoProfile: j['auto_profile'] == true,
         addrV4: (j['addr_v4'] as String?) ?? '',
+        transport: (j['transport'] as String?) == 'masque' ? 'masque' : 'wireguard',
+        hasMasque: j['has_masque'] == true,
+        hasWireGuard: j['has_wireguard'] != false, // старое ядро поля не шлёт: считаем, что WireGuard есть
+        ownAwg: {for (final e in ((j['own_awg'] as Map?) ?? const {}).entries) '${e.key}'.toLowerCase(): '${e.value}'},
+        masque: j['masque'] is Map<String, dynamic> ? WarpMasqueInfoDto.fromJson(j['masque'] as Map<String, dynamic>) : const WarpMasqueInfoDto(),
       );
 }
 
 /// Итог пробы одного профиля при подборе.
 class WarpScanResultDto {
-  const WarpScanResultDto({required this.profile, this.ok = false, this.latencyMs = 0, this.cls = ''});
+  const WarpScanResultDto({required this.profile, this.ok = false, this.latencyMs = 0, this.cls = '', this.stable = 0});
 
   final WarpProfileDto profile;
   final bool ok;
   final int latencyMs;
   final String cls;
+  final int stable; // сколько проб из нескольких прошло (устойчивость); 0 — повторно не проверялся
 
   factory WarpScanResultDto.fromJson(Map<String, dynamic> j) => WarpScanResultDto(
         profile: WarpProfileDto.fromJson((j['profile'] as Map<String, dynamic>?) ?? const {}),
         ok: j['ok'] == true,
         latencyMs: (j['latency_ms'] as num?)?.toInt() ?? 0,
         cls: (j['class'] as String?) ?? '',
+        stable: (j['stable'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// «Подобрать и поделиться»: рабочие профили WARP на этой сети и готовый .conf (AmneziaWG) лучшего. В conf приватный ключ аккаунта.
+class WarpPickDto {
+  const WarpPickDto({this.tried = 0, this.ranked = const [], this.conf = '', this.note = ''});
+
+  final int tried;
+  final List<WarpScanResultDto> ranked;
+  final String conf;
+  final String note;
+
+  factory WarpPickDto.fromJson(Map<String, dynamic> j) => WarpPickDto(
+        tried: (j['tried'] as num?)?.toInt() ?? 0,
+        ranked: [for (final x in (j['ranked'] as List? ?? const [])) WarpScanResultDto.fromJson(x as Map<String, dynamic>)],
+        conf: (j['conf'] as String?) ?? '',
+        note: (j['note'] as String?) ?? '',
       );
 }
 
@@ -1155,6 +1646,24 @@ abstract class DaemonApi {
   Future<MeasureDto> measureState();
   Future<NodeDto> connectBest();
   Future<List<DayTrafficDto>> dailyTraffic({int days = 30});
+  Future<AppTrafficDto> appTraffic({int days = 7});
+  /// Проверка сервисов (ChatGPT, Gemini, Netflix, YouTube Premium) и типа адреса через активный выход.
+  Future<ServiceReportDto> serviceCheck() async => throw ApiException(501, 'проверка сервисов не поддерживается этим ядром');
+
+  /// Замер QUIC Opener на сети: узел hysteria2/tuic пробуется с каждым вариантом приманки во временном движке (VPN не затрагивается); до нескольких минут.
+  Future<QuicTestDto> quicTest() async => throw ApiException(501, 'замер QUIC Opener не поддерживается этим ядром');
+
+  /// Применяет вариант приманки (запись режим[:cN][:lN][:tN]); ядро перезапускается.
+  Future<void> quicApply(String variant) async => throw ApiException(501, 'применение QUIC Opener не поддерживается этим ядром');
+  /// Автоподбор профиля desync под сеть (долгий: десятки секунд). [apply] — записать победителя в правило шаблона «Обход DPI без VPN» на стороне демона.
+  Future<DesyncPickDto> desyncPick({List<String> domains = const [], bool apply = false}) async => throw ApiException(501, 'автоподбор desync не поддерживается этим ядром');
+  Future<void> setAppTraffic(bool on);
+  Future<void> clearAppTraffic();
+  Future<WebDavDto> webdav();
+  Future<WebDavDto> setWebdav({required String url, required String user, String? password, String? passphrase}); // null: оставить прежнее; пустая парольная фраза выключает шифрование
+  Future<WebDavRemoteDto> webdavCheck();
+  Future<WebDavRemoteDto> webdavUpload();
+  Future<Map<String, dynamic>> webdavFetch({String passphrase = ''}); // фраза нужна для копии, зашифрованной на другом устройстве (не сохраняется)
   Future<DiagDto> diagnostics();
   Future<Map<String, dynamic>> backupExport();
   Future<String> backupImport(Map<String, dynamic> doc);
@@ -1170,6 +1679,7 @@ abstract class DaemonApi {
   Future<List<UserSetDto>> userSets();
   Future<UserSetDto> addUserSet(String url, String title); // скачивается и проверяется сразу
   Future<void> removeUserSet(String id);
+  Future<RuleTestDto> testRouteRule(String target); // «проверить правило»: домен, IP или имя процесса; без соединения
   Future<String?> putRouteRules(List<RouteRuleDto> rules); // null — применено; иначе текст ошибки перезапуска
   Future<List<RouteProfileDto>> routeProfiles();
   Future<RouteProfileDto> createRouteProfile(String name, {String from = ''});
@@ -1178,10 +1688,17 @@ abstract class DaemonApi {
   Future<void> deleteRouteProfile(String id);
   Future<String?> activateRouteProfile(String id); // null — применено; иначе текст ошибки перезапуска VPN
   Future<String> shareRouteProfile(String id); // ссылка brod://route/…
+  Future<void> setSourceRouteProfile(String source, String profileId); // привязать профиль к источнику ('' — снять)
+  Future<List<RouteOfferDto>> routeOffers(); // профили, присланные подписками
+  Future<RouteProfileDto> acceptRouteOffer(String source, {String name = '', bool bind = false}); // создаёт профиль, не включая его
+  Future<void> dismissRouteOffer(String source);
   Future<List<SourceDto>> sources();
   Future<void> addSource(String name, String url);
   Future<void> setSourceEnabled(String name, bool on);
   Future<void> removeSource(String name);
+
+  /// Свой User-Agent источника (пусто — стандартный) и отправка HWID устройства.
+  Future<void> setSourceOptions(String name, String userAgent, bool hwid);
   // автопоиск источников: кандидаты лежат отдельно, заводит их только владелец
   Future<List<CandidateDto>> sourceCandidates();
   Future<String> addCandidate(String id); // имя созданного источника
@@ -1200,10 +1717,21 @@ abstract class DaemonApi {
   Future<UpdateDto> downloadUpdate({bool allowMetered = false}); // скачать файл своей платформы и проверить по манифесту (ход — в update())
   Future<WarpStateDto> warpState(); // окно «Cloudflare WARP»: аккаунт, действующий и запомненный для сети профиль
   Future<List<WarpScanResultDto>> warpScan({bool apply = true, int stopAtGood = 0}); // подбор профиля под текущую сеть (до нескольких минут)
+  Future<WarpPickDto> warpPick({int top = 5}); // подобрать профиль под сеть и выдать .conf лучшего (Brod сам не меняется)
   Future<void> warpParams(Map<String, String> params); // ручные параметры (ключи warp.*) одной записью; ядро пересоздаётся один раз
   Future<void> warpReset(); // вернуть умолчания
-  Future<String> warpRegister({bool replace = false}); // создаёт аккаунт WARP (напрямую или через активный узел), ядро перезапускается
+  /// Создаёт аккаунт WARP: напрямую, через прокси proxy (socks5/http, не сохраняется) или через активный узел; ядро перезапускается.
+  Future<String> warpRegister({bool replace = false, String proxy = ''});
+  // MASQUE как второй транспорт WARP (транспорт переключается настройкой warp.transport через putSetting)
+  Future<WarpMasqueProbeDto> warpProbe() async => throw ApiException(501, 'Проверка WARP не поддерживается этим ядром'); // проба текущего WireGuard/AmneziaWG (POST /v1/warp/probe)
+  Future<String> warpMasqueRegister({bool replace = false, String proxy = ''}) async => throw ApiException(501, 'MASQUE не поддерживается этим ядром');
+  Future<WarpMasqueProbeDto> warpMasqueProbe() async => throw ApiException(501, 'MASQUE не поддерживается этим ядром');
+  Future<WarpMasquePickDto> warpMasquePick({bool apply = true}) async => throw ApiException(501, 'MASQUE не поддерживается этим ядром');
+  Future<void> warpMasqueParams(Map<String, String> params) async => throw ApiException(501, 'MASQUE не поддерживается этим ядром');
+  /// Свои параметры AmneziaWG (ключи jc…i5): заменяют встроенную маскировку целиком; пустая карта возвращает её. Ядро перезапускается.
+  Future<void> warpAwg(Map<String, String> params) async => throw ApiException(501, 'Ручные параметры AmneziaWG не поддерживаются этим ядром');
   Future<String> warpImport(Map<String, dynamic> account, {bool replace = false}); // готовый warp-account.json
+  Future<String> warpImportText(String text, {bool replace = false}); // текст конфига wg-quick (.conf) из WARP или другого генератора
   Future<String> refreshSources();
   Future<String> checkNow();
   Future<void> reportStart(); // диагностический отчёт: запуск в фоне, ход и итог — reportState()
@@ -1336,8 +1864,8 @@ class UnixApi implements DaemonApi {
 
   @override
   Future<List<NodeDto>> nodes({bool alive = false, bool favorites = false, int limit = 300, String source = ''}) async {
-    final path = '/v1/nodes?limit=$limit${alive ? '&alive=1' : ''}${favorites ? '&favorites=1' : ''}${source.isEmpty ? '' : '&source=$source'}';
-    // метка версии списка: не изменился — демон отвечает 304 без тела, разбор полумегабайта JSON пропускается
+    final path = '/v1/nodes?limit=$limit${alive ? '&alive=1' : ''}${favorites ? '&favorites=1' : ''}${source.isEmpty ? '' : '&source=${Uri.encodeQueryComponent(source)}'}';
+    // метка версии списка : не изменился — демон отвечает 304 без тела, разбор полумегабайта JSON пропускается
     final cached = _nodesCache[path];
     final tag = _Tag(cached?.etag);
     final r = await _callAny('GET', path, null, null, tag);
@@ -1469,6 +1997,44 @@ class UnixApi implements DaemonApi {
   }
 
   @override
+  Future<AppTrafficDto> appTraffic({int days = 7}) async => AppTrafficDto.fromJson(await _call('GET', '/v1/traffic/apps?days=$days'));
+
+  @override
+  Future<ServiceReportDto> serviceCheck() async => ServiceReportDto.fromJson(await _call('POST', '/v1/service-check', null, const Duration(seconds: 90)));
+
+  @override
+  Future<QuicTestDto> quicTest() async => QuicTestDto.fromJson(await _call('POST', '/v1/quic/test', const <String, Object>{}, const Duration(minutes: 5)));
+
+  @override
+  Future<void> quicApply(String variant) async => _call('POST', '/v1/quic/apply', {'variant': variant}, const Duration(seconds: 60));
+  @override
+  Future<DesyncPickDto> desyncPick({List<String> domains = const [], bool apply = false}) async =>
+      DesyncPickDto.fromJson(await _call('POST', '/v1/desync/pick', {if (domains.isNotEmpty) 'domains': domains, 'apply': apply}, const Duration(minutes: 5)));
+
+  @override
+  Future<void> setAppTraffic(bool on) async => _call('PUT', '/v1/traffic/apps', {'enabled': on}, const Duration(seconds: 60)); // на Linux перезапускает VPN
+
+  @override
+  Future<void> clearAppTraffic() async => _call('DELETE', '/v1/traffic/apps');
+
+  @override
+  Future<WebDavDto> webdav() async => WebDavDto.fromJson(await _call('GET', '/v1/webdav'));
+
+  @override
+  Future<WebDavDto> setWebdav({required String url, required String user, String? password, String? passphrase}) async =>
+      WebDavDto.fromJson(await _call('PUT', '/v1/webdav', {'url': url, 'user': user, 'password': ?password, 'passphrase': ?passphrase}));
+
+  @override
+  Future<WebDavRemoteDto> webdavCheck() async => WebDavRemoteDto.fromJson(await _call('POST', '/v1/webdav/check', null, const Duration(seconds: 70)));
+
+  @override
+  Future<WebDavRemoteDto> webdavUpload() async => WebDavRemoteDto.fromJson(await _call('POST', '/v1/webdav/upload', null, const Duration(seconds: 90)));
+
+  @override
+  Future<Map<String, dynamic>> webdavFetch({String passphrase = ''}) =>
+      _call('POST', '/v1/webdav/fetch', passphrase.isEmpty ? null : {'passphrase': passphrase}, const Duration(seconds: 90));
+
+  @override
   Future<DiagDto> diagnostics() async => DiagDto.fromJson(await _call('POST', '/v1/diagnostics', null, const Duration(seconds: 40)));
 
   @override
@@ -1558,7 +2124,27 @@ class UnixApi implements DaemonApi {
   }
 
   @override
+  Future<void> setSourceRouteProfile(String source, String profileId) async => _call('PUT', '/v1/sources/${Uri.encodeComponent(source)}/route-profile', {'profile': profileId});
+
+  @override
+  Future<List<RouteOfferDto>> routeOffers() async {
+    final r = await _call('GET', '/v1/route-offers');
+    return [for (final e in (r['offers'] as List? ?? const [])) RouteOfferDto.fromJson(e as Map<String, dynamic>)];
+  }
+
+  @override
+  Future<RouteProfileDto> acceptRouteOffer(String source, {String name = '', bool bind = false}) async =>
+      RouteProfileDto.fromJson(await _call('POST', '/v1/route-offers/${Uri.encodeComponent(source)}/accept', {if (name.isNotEmpty) 'name': name, 'bind': bind}));
+
+  @override
+  Future<void> dismissRouteOffer(String source) async => _call('POST', '/v1/route-offers/${Uri.encodeComponent(source)}/dismiss');
+
+  @override
   Future<String> shareRouteProfile(String id) async => (await _call('GET', '/v1/route-profiles/${Uri.encodeComponent(id)}/share'))['link'] as String? ?? '';
+
+  @override
+  Future<RuleTestDto> testRouteRule(String target) async =>
+      RuleTestDto.fromJson(await _call('POST', '/v1/route-rules/test', {'target': target}, const Duration(seconds: 30)));
 
   @override
   Future<String?> putRouteRules(List<RouteRuleDto> rules) async {
@@ -1580,6 +2166,9 @@ class UnixApi implements DaemonApi {
 
   @override
   Future<void> removeSource(String name) async => _call('DELETE', '/v1/sources/${Uri.encodeComponent(name)}');
+
+  @override
+  Future<void> setSourceOptions(String name, String userAgent, bool hwid) async => _call('POST', '/v1/sources/${Uri.encodeComponent(name)}/options', {'user_agent': userAgent, 'hwid': hwid});
 
   @override
   Future<List<CandidateDto>> sourceCandidates() async {
@@ -1668,20 +2257,52 @@ class UnixApi implements DaemonApi {
   }
 
   @override
+  Future<WarpPickDto> warpPick({int top = 5}) async =>
+      WarpPickDto.fromJson(await _call('POST', '/v1/warp/pick', {'top': top}, const Duration(minutes: 6)));
+
+  @override
   Future<void> warpParams(Map<String, String> params) async => _call('PUT', '/v1/warp/params', params, const Duration(seconds: 60));
 
   @override
   Future<void> warpReset() async => _call('POST', '/v1/warp/reset');
 
   @override
-  Future<String> warpRegister({bool replace = false}) async {
-    await _call('POST', '/v1/warp/register', {'replace': replace}, const Duration(seconds: 120));
+  Future<String> warpRegister({bool replace = false, String proxy = ''}) async {
+    await _call('POST', '/v1/warp/register', {'replace': replace, if (proxy.isNotEmpty) 'proxy': proxy}, const Duration(seconds: 120));
     return 'WARP настроен';
   }
 
   @override
+  Future<String> warpMasqueRegister({bool replace = false, String proxy = ''}) async {
+    await _call('POST', '/v1/warp/masque/register', {'replace': replace, if (proxy.isNotEmpty) 'proxy': proxy}, const Duration(seconds: 120));
+    return 'MASQUE-устройство зарегистрировано';
+  }
+
+  @override
+  Future<WarpMasqueProbeDto> warpProbe() async => WarpMasqueProbeDto.fromJson(await _call('POST', '/v1/warp/probe', null, const Duration(seconds: 60)));
+
+  @override
+  Future<WarpMasqueProbeDto> warpMasqueProbe() async => WarpMasqueProbeDto.fromJson(await _call('POST', '/v1/warp/masque/probe', null, const Duration(seconds: 60)));
+
+  @override
+  Future<WarpMasquePickDto> warpMasquePick({bool apply = true}) async =>
+      WarpMasquePickDto.fromJson(await _call('POST', '/v1/warp/masque/pick', {'apply': apply}, const Duration(minutes: 6)));
+
+  @override
+  Future<void> warpMasqueParams(Map<String, String> params) async => _call('PUT', '/v1/warp/masque/params', params, const Duration(seconds: 60));
+
+  @override
+  Future<void> warpAwg(Map<String, String> params) async => _call('PUT', '/v1/warp/awg', {'awg': params}, const Duration(seconds: 60));
+
+  @override
   Future<String> warpImport(Map<String, dynamic> account, {bool replace = false}) async {
     await _call('POST', '/v1/warp/import', {'account': account, 'replace': replace}, const Duration(seconds: 60));
+    return 'Аккаунт WARP загружен';
+  }
+
+  @override
+  Future<String> warpImportText(String text, {bool replace = false}) async {
+    await _call('POST', '/v1/warp/import', {'text': text, 'replace': replace}, const Duration(seconds: 60));
     return 'Аккаунт WARP загружен';
   }
 

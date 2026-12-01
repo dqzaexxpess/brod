@@ -74,8 +74,8 @@ type SampleNode struct {
 }
 
 // SampleNodes выбирает случайные присутствующие узлы: не больше perProto на протокол и не больше protos самых частых протоколов. WireGuard
-// берётся всегда, если он есть: сравнение «живы только WireGuard» без него теряет смысл, а по числу узлов он обычно не в первой шестёрке.
-func (s *Store) SampleNodes(perProto, protos int) ([]SampleNode, error) {
+// берётся всегда, если он есть (skipV6WG — без узлов WireGuard с IPv6-адресом сервера: при отсутствии IPv6 у хоста их проверка заведомо провалится): сравнение «живы только WireGuard» без него теряет смысл, а по числу узлов он обычно не в первой шестёрке.
+func (s *Store) SampleNodes(perProto, protos int, skipV6WG bool) ([]SampleNode, error) {
 	ps, err := s.NodeCounts()
 	if err != nil {
 		return nil, err
@@ -102,10 +102,15 @@ func (s *Store) SampleNodes(perProto, protos int) ([]SampleNode, error) {
 			pick = append(pick, "wireguard")
 		}
 	}
+	v6skip := 0
+	if skipV6WG {
+		v6skip = 1
+	}
 	var out []SampleNode
 	for _, proto := range pick {
 		rows, err := s.rd.Query(`SELECT n.id, n.server NOT LIKE '%:%' AND n.server GLOB '*[A-Za-z]*' FROM nodes n
-			WHERE `+protoSQL+`=? AND EXISTS (SELECT 1 FROM node_sources ns WHERE ns.node=n.id AND ns.present=1) ORDER BY RANDOM() LIMIT ?`, proto, perProto)
+			WHERE `+protoSQL+`=? AND EXISTS (SELECT 1 FROM node_sources ns WHERE ns.node=n.id AND ns.present=1)
+			AND (?=0 OR n.server NOT LIKE '%:%' OR `+protoSQL+` NOT IN ('wireguard','awg','amneziawg')) ORDER BY RANDOM() LIMIT ?`, proto, v6skip, perProto)
 		if err != nil {
 			return nil, err
 		}

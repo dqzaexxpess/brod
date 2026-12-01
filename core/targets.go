@@ -688,7 +688,15 @@ func (c *Core) verifyTargetCandidates(ctx context.Context, t store.Target, want 
 		order = append(order, store.SelDirect)
 	}
 	if sel, err := c.st.Selection(store.TargetScope(t.ID)); err == nil {
-		order = append(order, sel.Fallbacks...)
+		ru := map[string]bool{}
+		if c.AvoidRU() {
+			ru = c.ruExitNodes()
+		}
+		for _, id := range sel.Fallbacks {
+			if !ru[id] {
+				order = append(order, id)
+			}
+		}
 	}
 	hist, err := c.st.Histories(netID, now)
 	if err != nil {

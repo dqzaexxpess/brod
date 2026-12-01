@@ -305,7 +305,7 @@ func (c *Core) Alternatives(ctx context.Context, n int) ([]Candidate, error) {
 			tried[nd.ID] = true
 		}
 		var rest []store.NodeRec
-		for _, nd := range withoutChains(more) {
+		for _, nd := range c.withoutAvoidedRU(withoutChains(more)) {
 			if !tried[nd.ID] {
 				rest = append(rest, nd)
 			}
@@ -337,6 +337,7 @@ func (c *Core) freshNodes(hist map[string]store.History, now time.Time, skip str
 		out = append(out, rs...)
 	}
 	out = withoutChains(out) // цепочки выбирает только пользователь
+	out = c.withoutAvoidedRU(out)
 	sort.SliceStable(out, func(i, j int) bool {
 		if !out[i].LastSeen.Equal(out[j].LastSeen) {
 			return out[i].LastSeen.After(out[j].LastSeen)
@@ -681,7 +682,14 @@ func (c *Core) maybeAutoSwap(from string, alts []string) {
 	}
 	c.swapAt = now
 	c.swapMu.Unlock()
-	for _, id := range alts {
+	ru := map[string]bool{}
+	if c.AvoidRU() {
+		ru = c.ruExitNodes()
+	}
+	for _, id := range c.rankAlternatives(alts) {
+		if ru[id] { // запасные из базы могли быть собраны до того, как выход узла определился как российский
+			continue
+		}
 		if err := c.Connect(id, "auto"); err == nil {
 			c.bus.Publish(store.Event{Kind: EvAutoSwap, Initiator: "auto", Node: id, Detail: detail(map[string]any{"from": from})})
 			return

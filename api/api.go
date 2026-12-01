@@ -212,9 +212,9 @@ func fail(w http.ResponseWriter, err error) {
 		code = http.StatusForbidden
 	case errors.Is(err, core.ErrInvalid):
 		code = http.StatusBadRequest
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, core.ErrNoNode):
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, core.ErrNoNode), errors.Is(err, core.ErrNoWebDAVBackup):
 		code = http.StatusNotFound
-	case errors.Is(err, core.ErrBusy), errors.Is(err, core.ErrNoCandidates), errors.Is(err, core.ErrMetered), errors.Is(err, core.ErrConflict):
+	case errors.Is(err, core.ErrNeedPassphrase), errors.Is(err, core.ErrBusy), errors.Is(err, core.ErrNoCandidates), errors.Is(err, core.ErrMetered), errors.Is(err, core.ErrConflict):
 		code = http.StatusConflict
 	case strings.Contains(strings.ToLower(err.Error()), "database is closed"):
 		// ядро пересоздаётся (смена режима, перезапуск после настроек): не «ошибка базы», а просьба повторить

@@ -1,0 +1,21 @@
+# Хуки pacman: то же, что postinst/prerm в scripts/make-deb.sh (setcap на brodd, NetworkManager, снятие киллсвитча при удалении).
+post_install() {
+  setcap cap_net_admin,cap_net_bind_service,cap_net_raw+ep /opt/brod/brodd ||
+    echo "brod: setcap не удался: режим TUN работать не будет; повторить: sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw+ep /opt/brod/brodd" >&2
+  systemctl reload NetworkManager >/dev/null 2>&1 || true
+  echo "brod: для DNS через systemd-resolved выдайте права своему пользователю: sudo /opt/brod/deploy/tun-setup.sh /opt/brod/brodd"
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  pgrep -x brodd >/dev/null 2>&1 && echo "brod: демон ещё работает: закройте приложение (в трее «Выход»)" >&2
+  [ -x /opt/brod/brodd ] && /opt/brod/brodd --release-killswitch >/dev/null 2>&1 || true
+}
+
+post_remove() {
+  systemctl reload NetworkManager >/dev/null 2>&1 || true
+  echo "brod: данные пользователей (~/.local/share/brod, ~/.config/brod) не тронуты; правило polkit для DNS, если выдавали: /etc/polkit-1/rules.d/50-brod-dns.rules"
+}

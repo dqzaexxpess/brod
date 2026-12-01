@@ -1,0 +1,67 @@
+# Maintainer: ЗАПОЛНИТЬ (Имя <почта>)
+# Шаблон AUR-пакета brod-bin: собирается из готового релизного архива (scripts/make-release-linux.sh), ничего не компилирует.
+# НЕ ОПУБЛИКОВАН. Перед публикацией:
+#   1. выставить pkgver и _base (адрес, где лежат brod-<версия>-linux-amd64.tar.gz и SHA256SUMS);
+#   2. `updpkgsums` (подставит sha256 архива) и `makepkg --printsrcinfo > .SRCINFO`;
+#   3. проверить: `namcap PKGBUILD`, `makepkg -f`, `namcap brod-bin-*.pkg.tar.zst`.
+# Состав и пути те же, что у scripts/make-deb.sh: /opt/brod, ссылки в /usr/bin, ярлык и значок, правило NetworkManager.
+pkgname=brod-bin
+pkgver=0.4.0
+pkgrel=1
+pkgdesc='Brod: personal VPN client (Flutter app, brodd daemon, brodctl CLI), prebuilt release'
+arch=('x86_64')
+url='https://github.com/dqzaexxpess/brod-releases'
+license=('GPL-3.0-only')
+depends=('gtk3' 'libcap')
+optdepends=('libayatana-appindicator: tray icon'
+            'polkit: DNS routing through systemd-resolved'
+            'networkmanager: keeps brod0 unmanaged (rule installed in /etc/NetworkManager/conf.d)')
+provides=('brod')
+conflicts=('brod')
+options=('!strip' '!debug')
+install=brod-bin.install
+# TODO: уточнить итоговый адрес релизов (аккаунт GitHub сейчас ограничен), при необходимости заменить
+_base="https://github.com/dqzaexxpess/brod-releases/releases/download/v${pkgver}"
+_tar="brod-${pkgver}-linux-amd64.tar.gz"
+source=("${_tar}::${_base}/${_tar}"
+        "SHA256SUMS::${_base}/SHA256SUMS")
+sha256sums=('SKIP'   # заменить на sha256 архива (updpkgsums)
+            'SKIP')  # SHA256SUMS проверяется ниже в prepare(): он сам служит второй проверкой
+
+prepare() {
+  cd "$srcdir"
+  # архив должен совпасть с суммой, опубликованной рядом с релизом (а не только с суммой в этом PKGBUILD)
+  grep -F "  ${_tar}" SHA256SUMS | sha256sum -c -
+  mkdir -p brod
+  # без владельцев и прав из архива; GNU tar не распаковывает пути с «..» и абсолютные
+  tar --no-same-owner --no-same-permissions -xzf "${_tar}" -C brod
+  read -r _ver _platform < brod/BROD-RELEASE
+  [ "$_platform" = linux-amd64 ] && [ "$_ver" = "$pkgver" ] ||
+    { echo "метка архива (${_ver} ${_platform}) не совпадает с pkgver=${pkgver}" >&2; return 1; }
+}
+
+package() {
+  cd "$srcdir/brod"
+  install -d "$pkgdir/opt/brod/deploy" "$pkgdir/usr/bin" "$pkgdir/etc/NetworkManager/conf.d"
+  # приложение без install.sh и deploy/ (помощник обновлений не нужен: обновляет пакетный менеджер)
+  (tar --exclude=./install.sh --exclude=./deploy -cf - .) | tar -C "$pkgdir/opt/brod" -xf -
+  install -m755 deploy/tun-setup.sh "$pkgdir/opt/brod/deploy/tun-setup.sh"
+  install -m644 deploy/NetworkManager-brod.conf "$pkgdir/opt/brod/deploy/NetworkManager-brod.conf"
+  install -m644 deploy/NetworkManager-brod.conf "$pkgdir/etc/NetworkManager/conf.d/90-brod.conf"
+  chmod -R go-w "$pkgdir/opt/brod"
+  for t in brod brodd brodctl; do ln -s "/opt/brod/$t" "$pkgdir/usr/bin/$t"; done
+  install -Dm644 data/flutter_assets/assets/app_icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/dev.godbtw.brod.png"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/dev.godbtw.brod.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Brod
+GenericName=VPN
+Comment=Личный VPN-клиент
+Exec=/opt/brod/brod
+Icon=dev.godbtw.brod
+Terminal=false
+Categories=Network;
+StartupWMClass=dev.godbtw.brod
+StartupNotify=false
+DESKTOP
+}

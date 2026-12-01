@@ -19,10 +19,17 @@ import (
 )
 
 const (
-	apiBase = "https://api.cloudflareclient.com/v0a2158"
+	apiPath = "/v0a2158"
+	apiBase = "https://" + apiHost + apiPath
 	// Эти заголовки ожидает API потребительского клиента (как у официального приложения).
 	clientVersion = "a-6.3-2158"
 	userAgent     = "okhttp/3.12.1"
+
+	// MASQUE-устройство API принимает только у более новой сборки клиента (путь и версия связаны: несовпадение отклоняется).
+	// Значения по рабочему клиенту usque (Diniboy1123/usque, internal/consts.go).
+	masqueAPIPath       = "/v0a4471"
+	masqueClientVersion = "a-6.35-4471"
+	masqueUserAgent     = "WARP for Android"
 )
 
 // Account — зарегистрированное устройство. Содержит секреты.
@@ -37,6 +44,13 @@ type Account struct {
 	ClientID      string    `json:"client_id"` // base64 из трёх байт: «reserved» для обычного WG
 	EndpointHost  string    `json:"endpoint_host"`
 	CreatedAt     time.Time `json:"created_at"`
+	// Masque — необязательные данные второго транспорта (MASQUE, отдельное устройство). Старые файлы без него читаются как раньше;
+	// WireGuard-поля выше при регистрации MASQUE не меняются. Аккаунт может быть и только MASQUE (WireGuard-полей тогда нет).
+	Masque *MasqueAccount `json:"masque,omitempty"`
+	// AWG — свои параметры AmneziaWG из загруженного .conf ([Interface]: jc, jmin, jmax, s1–s4, h1–h4, i1–i5; ключи в нижнем регистре,
+	// значения строками). Если заданы, заменяют генерируемую маску целиком (настройка warp.mask не действует). Старые файлы без поля читаются
+	// как раньше.
+	AWG map[string]string `json:"awg,omitempty"`
 }
 
 // GenerateKey создаёт пару X25519 (base64, как у WireGuard).
@@ -49,6 +63,11 @@ func GenerateKey() (priv, pub string, err error) {
 }
 
 func do(ctx context.Context, c *http.Client, method, url, token string, body any) ([]byte, error) {
+	return doAs(ctx, c, userAgent, clientVersion, method, url, token, body)
+}
+
+// doAs — do с заданными User-Agent и CF-Client-Version (у MASQUE-регистрации они свои).
+func doAs(ctx context.Context, c *http.Client, ua, ver, method, url, token string, body any) ([]byte, error) {
 	var r io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -58,8 +77,8 @@ func do(ctx context.Context, c *http.Client, method, url, token string, body any
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("CF-Client-Version", clientVersion)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("CF-Client-Version", ver)
 	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -76,29 +95,18 @@ func do(ctx context.Context, c *http.Client, method, url, token string, body any
 	return data, nil
 }
 
-// Register регистрирует новое устройство и включает WARP. c может быть nil: тогда обычный запрос, а если сеть режет TLS по SNI
-// api.cloudflareclient.com (см. nosni.go) — повтор без SNI с проверкой сертификата.
+// Register регистрирует новое устройство и включает WARP через встроенный хост API. c может быть nil: тогда обычный запрос, а если сеть
+// режет TLS по SNI api.cloudflareclient.com (см. nosni.go) — повтор без SNI с проверкой сертификата.
 func Register(ctx context.Context, c *http.Client) (*Account, error) {
-	if c == nil {
-		a, err := register(ctx, &http.Client{Timeout: 6 * time.Second})
-		if err == nil {
-			return a, nil
-		}
-		if a2, err2 := register(ctx, noSNIClient(10*time.Second)); err2 == nil {
-			return a2, nil
-		} else {
-			return nil, fmt.Errorf("%w (запасной путь без SNI: %v)", err, err2)
-		}
-	}
-	return register(ctx, c)
+	return RegisterHosts(ctx, c, nil)
 }
 
-func register(ctx context.Context, c *http.Client) (*Account, error) {
+func register(ctx context.Context, c *http.Client, base string) (*Account, error) {
 	priv, pub, err := GenerateKey()
 	if err != nil {
 		return nil, err
 	}
-	data, err := do(ctx, c, http.MethodPost, apiBase+"/reg", "", map[string]any{
+	data, err := do(ctx, c, http.MethodPost, base+"/reg", "", map[string]any{
 		"key": pub, "install_id": "", "fcm_token": "", "model": "PC", "serial_number": "", "locale": "en_US",
 		"tos": time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 	})
@@ -128,7 +136,7 @@ func register(ctx context.Context, c *http.Client) (*Account, error) {
 		return nil, fmt.Errorf("неожиданный ответ регистрации (id=%q, peers=%d)", r.ID, len(r.Config.Peers))
 	}
 	// включить WARP на устройстве (без этого пир может не принимать рукопожатие)
-	if _, err := do(ctx, c, http.MethodPatch, apiBase+"/reg/"+r.ID, r.Token, map[string]any{"warp_enabled": true}); err != nil {
+	if _, err := do(ctx, c, http.MethodPatch, base+"/reg/"+r.ID, r.Token, map[string]any{"warp_enabled": true}); err != nil {
 		return nil, fmt.Errorf("включение WARP: %w", err)
 	}
 	return &Account{
@@ -156,7 +164,7 @@ type Options struct {
 	// AWG: если Mask != "", включается AmneziaWG с клиентской маскировкой (только клиентские параметры: сервер WARP
 	// обфускацию заголовков не понимает).
 	Mask           string // quic | dns | stun | sip (пусто = обычный WireGuard)
-	MaskHost       string // домен для маскировки (SNI при quic); по умолчанию www.google.com
+	MaskHost       string // домен для маскировки (SNI при quic, имя в запросе при dns); по умолчанию www.google.com (quic) и yandex.ru (dns)
 	Browser        string // chrome | firefox | curl (только quic)
 	Jc, Jmin, Jmax uint32
 	// IPv4Only: только IPv4 (адрес интерфейса и allowed_ips без IPv6). На Windows отправка рукопожатия падала с `wsasendmsg: invalid pointer
@@ -168,6 +176,16 @@ type Options struct {
 func (a *Account) Endpoint(o Options) map[string]any {
 	if o.Tag == "" {
 		o.Tag = "warp"
+	}
+	own := a.HasAWG()
+	if own { // сервер из своего профиля, пока адрес и порт не заданы вручную или подбором
+		h, p := a.ConfEndpoint()
+		if o.Endpoint == "" {
+			o.Endpoint = h
+		}
+		if o.Port == 0 {
+			o.Port = p
+		}
 	}
 	if o.Endpoint == "" {
 		o.Endpoint = "engage.cloudflareclient.com"
@@ -193,6 +211,10 @@ func (a *Account) Endpoint(o Options) map[string]any {
 		"type": "wireguard", "tag": o.Tag, "mtu": o.MTU, "address": addrs, "private_key": a.PrivateKey,
 		"peers": []any{peer},
 	}
+	if own { // свой профиль заменяет маску целиком: ни jc/jmin/jmax по умолчанию, ни ip/id/ib, ни reserved
+		a.awgEndpointFields(ep)
+		return ep
+	}
 	if o.Mask == "" {
 		if r := a.Reserved(); r != nil {
 			peer["reserved"] = r
@@ -204,6 +226,10 @@ func (a *Account) Endpoint(o Options) map[string]any {
 	if o.Mask == "quic" {
 		ep["id"] = firstNonEmpty(o.MaskHost, "www.google.com")
 		ep["ib"] = firstNonEmpty(o.Browser, "chrome")
+	} else if o.Mask == "dns" {
+		// без id движок подставляет случайный псевдодомен; у провайдеров с фильтром по именам проходит запрос на известный домен
+		// (рабочий профиль AWG-WARP у пользователя за жёстким провайдером: I1 = DNS-запрос yandex.ru), поэтому по умолчанию он
+		ep["id"] = firstNonEmpty(o.MaskHost, "yandex.ru")
 	} else if o.MaskHost != "" {
 		ep["id"] = o.MaskHost
 	}

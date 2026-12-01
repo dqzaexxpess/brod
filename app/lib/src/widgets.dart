@@ -62,8 +62,8 @@ class NodePills extends StatelessWidget {
     final e = node.exit;
     final cl = e == null ? null : cleanStyle(e.clean, cs);
     return Wrap(spacing: 6, runSpacing: 4, children: [
-      ...leading,
       if (node.own) const Pill(text: 'мой', icon: Icons.star_rounded, color: Colors.purple, filled: true),
+      ...leading, // «мой» всегда первой: остальные таблетки (в том числе «выход работает…» сверху) её не сдвигают
       if (showPing && node.latencyMs > 0) Pill(text: '${node.latencyMs} мс', icon: Icons.network_ping, color: pingColor(node.latencyMs, cs)),
       if (node.speedKBps > 0) Pill(text: '${node.speedMbps.toStringAsFixed(node.speedMbps < 10 ? 1 : 0)} Мбит/с', icon: Icons.speed, color: speedColor(node.speedMbps, cs)),
       if (callsStyle(node.udp, cs) case final c?) Pill(text: c.label, icon: c.icon, color: c.color, filled: node.udp == 'good'),
@@ -121,4 +121,54 @@ void showToast(BuildContext context, String text, {bool error = false}) {
       Expanded(child: Text(text, style: TextStyle(color: cs.onSurface, fontSize: 14))),
     ]),
   ));
+}
+
+
+/// Снимает фокус с поля ввода при нажатии вне его (`onTapOutside`). Без этого после перехода на другой экран и возврата поле снова
+/// получает фокус и поднимает клавиатуру (так же починено в общем поиске по настройкам).
+void dropFocus(PointerDownEvent _) => FocusManager.instance.primaryFocus?.unfocus();
+
+/// Цвета спокойной карточки: фон на ступень выше страницы (`surfaceContainer`) с очень слабым оттенком состояния и тонкой рамкой цвета состояния.
+/// Заливки `*Container` (яркие сплошные) сливались с выбранным сегментом и чипами и резали глаз; здесь выбранные элементы (`secondaryContainer`)
+/// всегда светлее фона карточки, а состояние читается по значку, рамке и заголовку.
+class SoftTone {
+  SoftTone(ColorScheme cs, Color? accent, {double tint = 0.07})
+      : bg = accent == null ? cs.surfaceContainer : Color.alphaBlend(accent.withValues(alpha: tint), cs.surfaceContainer),
+        border = accent == null ? cs.outlineVariant : accent.withValues(alpha: 0.45);
+
+  final Color bg;
+  final Color border;
+}
+
+Card softCard(BuildContext context, {Key? key, Color? accent, double tint = 0.07, required Widget child}) {
+  final t = SoftTone(Theme.of(context).colorScheme, accent, tint: tint);
+  return Card(
+    key: key,
+    elevation: 0,
+    margin: const EdgeInsets.symmetric(vertical: 4),
+    color: t.bg,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16), side: BorderSide(color: t.border)),
+    child: child,
+  );
+}
+
+/// Тема элементов внутри спокойной карточки: чипы и сегменты в одном тоне (выбранный светлее фона, невыбранный прозрачный с контуром).
+ThemeData softCardTheme(ThemeData base) {
+  final cs = base.colorScheme;
+  return base.copyWith(
+    chipTheme: base.chipTheme.copyWith(
+      backgroundColor: cs.surfaceContainerHighest,
+      selectedColor: cs.secondaryContainer,
+      side: BorderSide(color: cs.outlineVariant),
+      labelStyle: TextStyle(color: cs.onSurface),
+      checkmarkColor: cs.onSecondaryContainer,
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: ButtonStyle(
+        backgroundColor: WidgetStateProperty.resolveWith((st) => st.contains(WidgetState.selected) ? cs.secondaryContainer : Colors.transparent),
+        foregroundColor: WidgetStateProperty.resolveWith((st) => st.contains(WidgetState.selected) ? cs.onSecondaryContainer : cs.onSurfaceVariant),
+        side: WidgetStatePropertyAll(BorderSide(color: cs.outlineVariant)),
+      ),
+    ),
+  );
 }

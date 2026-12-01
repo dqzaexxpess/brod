@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -62,17 +63,18 @@ type RouteMatch struct {
 
 // RouteRule — одно правило.
 type RouteRule struct {
-	ID                string     `json:"id"`
-	Title             string     `json:"title,omitempty"`
-	Enabled           bool       `json:"enabled"`
-	Match             RouteMatch `json:"match"`
-	Action            string     `json:"action"`
-	BlockMethod       string     `json:"block_method,omitempty"`        // только при block: reject (по умолчанию, отказ клиенту) | drop (молча отбросить)
-	TLSFragment       bool       `json:"tls_fragment,omitempty"`        // дробить TLS ClientHello на части (обход DPI по SNI); для proxy и direct
-	TLSRecordFragment bool       `json:"tls_record_fragment,omitempty"` // дробить запись TLS на уровне записей; для proxy и direct
-	TLSSpoof          string     `json:"tls_spoof,omitempty"`           // подмена SNI (tlsspoof.go): имя сайта, которое увидит DPI в ложном ClientHello; Linux и Windows, для proxy и direct
-	TLSSpoofMethod    string     `json:"tls_spoof_method,omitempty"`    // wrong-sequence (по умолчанию) | wrong-checksum | wrong-ack | wrong-md5 | wrong-timestamp
-	Via               *RouteVia  `json:"via,omitempty"`                 // выход правила при action=proxy: узел, страна или WARP (routevia.go); пусто — общий диспетчер
+	ID                string      `json:"id"`
+	Title             string      `json:"title,omitempty"`
+	Enabled           bool        `json:"enabled"`
+	Match             RouteMatch  `json:"match"`
+	Action            string      `json:"action"`
+	BlockMethod       string      `json:"block_method,omitempty"`        // только при block: reject (по умолчанию, отказ клиенту) | drop (молча отбросить)
+	TLSFragment       bool        `json:"tls_fragment,omitempty"`        // дробить TLS ClientHello на части (обход DPI по SNI); для proxy и direct
+	TLSRecordFragment bool        `json:"tls_record_fragment,omitempty"` // дробить запись TLS на уровне записей; для proxy и direct
+	TLSSpoof          string      `json:"tls_spoof,omitempty"`           // подмена SNI (tlsspoof.go): имя сайта, которое увидит DPI в ложном ClientHello; Linux и Windows, для proxy и direct
+	TLSSpoofMethod    string      `json:"tls_spoof_method,omitempty"`    // wrong-sequence (по умолчанию) | wrong-checksum | wrong-ack | wrong-md5 | wrong-timestamp
+	Desync            *DesyncRule `json:"desync,omitempty"`              // движок desync (desync.go): профиль off | auto | custom и поля разреза; заменяет tls_fragment, tls_record_fragment и tls_spoof
+	Via               *RouteVia   `json:"via,omitempty"`                 // выход правила при action=proxy: узел, страна или WARP (routevia.go); пусто — общий диспетчер
 }
 
 const (
@@ -199,6 +201,9 @@ func (r *RouteRule) validate() error {
 		return err
 	}
 	if err := r.validateTLSSpoof(); err != nil {
+		return err
+	}
+	if err := r.validateDesync(); err != nil {
 		return err
 	}
 	if (r.TLSFragment || r.TLSRecordFragment) && r.Action == ActionBlock {
@@ -468,6 +473,9 @@ func (r RouteRule) routeObject() map[string]any {
 	if r.TLSSpoof != "" {
 		o["tls_spoof"] = r.TLSSpoof
 		o["tls_spoof_method"] = r.tlsSpoofMethod()
+	}
+	if d := r.Desync.engineObject(runtime.GOOS); d != nil {
+		o["desync"] = d
 	}
 	switch r.Action {
 	case ActionProxy:

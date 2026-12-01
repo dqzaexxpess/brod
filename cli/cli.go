@@ -61,18 +61,35 @@ const usage = `brodctl — управление демоном brodd
   vpn selftest                    самотест работающего туннеля: узел насквозь, DNS заблокированного, внешний запрос через туннель (IP выхода), заблокированный сайт
   node-check [УЗЕЛ]               сквозная проверка узла: запрос ЧЕРЕЗ узел до внешнего сайта, выход (IP, страна) или причина провала; без аргумента — активный
   udp [УЗЕЛ]                      замер UDP через узел (STUN): потери и задержка, годится ли узел для звонков; без аргумента — активный
+  quic test [-node УЗЕЛ|-all] [-modes СПИСОК] [-repeats N] [-timeout СЕК] [-apply]   замер QUIC Opener на этой сети: узел hysteria2/tuic пробуется с каждым вариантом приманки (VPN не затрагивается); таблица и лучший вариант
+  quic apply ВАРИАНТ              применить вариант (например on_v2:c3:l600; off — выключить): записывает quic.opener* и перезапускает ядро
+  service-check                   какие сервисы открываются через активный выход (ChatGPT, Gemini, Netflix, YouTube Premium) и тип IP выхода; эвристика
+  desync pick [-domain Д] [-top N] [-apply]  подобрать профиль обхода DPI (desync) под вашу сеть: перебор пресетов против тестовых доменов, рейтинг; -apply записывает лучший в правило «Обход DPI без VPN»
   rulesets update                 обновить списки маршрутизации TUN (заблокированное, банки, «только внутри РФ») и свои списки
   sets [list|add URL [--title Н]|rm ID]   свои списки маршрутизации по URL (.srs или JSON sing-box); в правилах — rule_set: ["ext-…"]
   notify-test                     проверить уведомления рабочего стола (две тестовые кнопки, узлы не затрагиваются)
   ota sources                     забрать подписанный список источников у издателя (раз в сутки ядро делает это само)
   warp probe                      проверить WARP (рукопожатие и HTTPS через endpoint)
   warp register [-force]          зарегистрировать аккаунт WARP (напрямую, иначе через активный узел)
-  warp import [-force] ФАЙЛ       загрузить готовый warp-account.json
+  warp import [-force] ФАЙЛ       загрузить warp-account.json или .conf (параметры AmneziaWG из .conf заменяют маску)
+  warp awg set КЛЮЧ=ЗНАЧЕНИЕ...   свои параметры AmneziaWG (jc jmin jmax s1-s4 h1-h4 i1-i5; регистр не важен), заменяют встроенную маскировку целиком; ядро перезапускается
+  warp awg clear                  убрать свои параметры AmneziaWG, вернуть встроенную маскировку
+  warp masque register [-force] [-proxy URL]
+                                  завести отдельное MASQUE-устройство WARP (WireGuard-аккаунт не трогается); включить: settings set warp.transport masque
+  warp masque probe               проверить MASQUE отдельным соединением (рукопожатие и HTTPS), не переключая транспорт
+  warp masque pick [-apply] [-host IP]...   подобрать эндпоинт × SNI × версию HTTP (h3/h2) под эту сеть (до минуты); -apply: лучшее в warp.masque_*
+                                  параметры: settings set warp.masque_sni | warp.masque_vhttp (auto|h3|h2) | warp.masque_host | warp.masque_port
+  warp export [-mask dns|stun|quic|sip|none] [-browser chrome|firefox|curl] [-domain ИМЯ] [-endpoint ХОСТ] [-port N] [-mtu N] [-ipv4] [-o ФАЙЛ]
+                                  профиль AmneziaWG (wg-quick) из аккаунта WARP для Throne, AmneziaVPN и др. (в нём приватный ключ)
+  warp pick [-top N] [-domain ИМЯ] [-ipv4] [-o ФАЙЛ]
+                                  подобрать профиль под сеть этого компьютера и выдать .conf лучшего (минуты)
                                   цепочка через WARP: settings set check.via_warp 1
 
 Источники
   sources                         список
-  sources add ИМЯ URL [--prio N]  добавить
+  sources add ИМЯ URL [--prio N] [--ua СТРОКА] [--hwid]  добавить
+  sources options ИМЯ [--ua СТРОКА] [--hwid]  свой User-Agent и отправка HWID
+  sources profile ИМЯ ПРОФИЛЬ|none  привязать профиль маршрутизации к источнику (включается при подключении узлом этого источника); none снимает
   sources enable|disable ИМЯ
   sources rm ИМЯ
   candidates [list]               найденные автопоиском источники (отдельно от списка источников): ссылок, схемы, дни наблюдения, живых из проверенных
@@ -92,6 +109,8 @@ const usage = `brodctl — управление демоном brodd
   rules [list]                    правила: действие, выход (страна/узел/WARP), текущая привязка, условия
   rules export                    правила JSON в стандартный вывод
   rules import ФАЙЛ|-             заменить весь список (JSON: список правил или {"rules":[…]})
+  rules test ЗНАЧЕНИЕ [--port N] [--network tcp|udp] [--process ИМЯ]  проверить домен, IP или процесс: какое правило и какой выход сработают (без соединения)
+  rules enable|disable №|ID|НАЗВАНИЕ…   включить или выключить правило без удаления
   rules via                       текущие привязки выходов правил (узел, запасной вариант, кандидатов)
   rules countries                 страны с проверенными узлами (для выхода «страна»)
   profiles [list]                 профили маршрутизации
@@ -99,7 +118,10 @@ const usage = `brodctl — управление демоном brodd
   profiles use ПРОФИЛЬ            переключить (перезапускает VPN); ПРОФИЛЬ — id, префикс или название
   profiles rename ПРОФИЛЬ ИМЯ | rm ПРОФИЛЬ
   profiles share ПРОФИЛЬ          ссылка brod://route/…
-  profiles import ССЫЛКА|ФАЙЛ|- [--name ИМЯ]   добавить профиль (не активируется)
+  profiles import ССЫЛКА|ФАЙЛ|- [--name ИМЯ]   добавить профиль (не активируется); ссылка brod://route/… или happ://routing/…, JSON
+  profiles offers                 профили, которые прислали подписки (заголовок routing) и ждут вашего решения
+  profiles accept ИСТОЧНИК [--name ИМЯ] [--bind]   принять предложение: создать профиль (не активируется), --bind привязывает к источнику
+  profiles dismiss ИСТОЧНИК       отклонить предложение
 
 Цели
   targets                         список целей
@@ -115,8 +137,13 @@ const usage = `brodctl — управление демоном brodd
   events [-f] [--after ID]        журнал событий (-f — следить)
   logs [-n N]                     лог движка (адреса и пароли скрыты)
   settings                        настройки; settings set КЛЮЧ ЗНАЧЕНИЕ
+                                  QUIC Opener (обход блокировки QUIC по первому пакету, нужен не всем): settings set quic.opener off|auto|on
   app-proxy                       адрес и учётные данные входа для приложений
   token create ИМЯ | list | revoke ИМЯ   токены приложений (показывается один раз)
+
+Статистика трафика по программам (локально, по умолчанию выключена)
+  traffic-apps [--days N]         топ программ за сегодня и за N дней (по умолчанию 7)
+  traffic-apps on|off|clear       включить / выключить учёт / стереть накопленное (хранится 30 дней)
 
 Киллсвитч Windows (без демона, консоль администратора; включение: settings set killswitch.enabled 1)
   killswitch release              снять правила (аварийно: демон упал и не поднимается, сеть заблокирована)
@@ -209,6 +236,12 @@ func (a *app) dispatch(cmd string, args []string) error {
 		})
 	case "udp":
 		return a.nodeUDP(args)
+	case "quic":
+		return a.quicCmd(args)
+	case "service-check":
+		return a.serviceCheck(args)
+	case "desync":
+		return a.desync(args)
 	case "alternatives", "alt":
 		return a.alternatives(args)
 	case "refresh":
@@ -242,6 +275,8 @@ func (a *app) dispatch(cmd string, args []string) error {
 			return nil
 		}
 		return errUsage
+	case "traffic-apps":
+		return a.trafficApps(args)
 	case "sets", "set":
 		return a.sets(args)
 	case "killswitch":
@@ -266,8 +301,31 @@ func (a *app) dispatch(cmd string, args []string) error {
 		if len(args) >= 1 && args[0] == "register" {
 			return a.warpRegister(args[1:])
 		}
+		if len(args) >= 2 && args[0] == "masque" && args[1] == "register" {
+			return a.warpMasqueRegister(args[2:])
+		}
+		if len(args) >= 2 && args[0] == "masque" && args[1] == "pick" {
+			return a.warpMasquePick(args[2:])
+		}
+		if len(args) == 2 && args[0] == "masque" && args[1] == "probe" {
+			return a.simplePost("/v1/warp/masque/probe", "WARP MASQUE", func(m map[string]any) string {
+				if m["ok"] == true {
+					return fmt.Sprintf("работает, %v мс (режим %v, %v:%v)", m["latency_ms"], m["vhttp"], m["host"], m["port"])
+				}
+				return fmt.Sprintf("НЕ работает: %v %v (h3 мог быть заблокирован: движок пробует откат на h2; повторите)", m["class"], m["detail"])
+			})
+		}
+		if len(args) >= 2 && args[0] == "awg" && (args[1] == "set" || args[1] == "clear") {
+			return a.warpAWG(args[1], args[2:])
+		}
 		if len(args) >= 1 && args[0] == "import" {
 			return a.warpImport(args[1:])
+		}
+		if len(args) >= 1 && args[0] == "export" {
+			return a.warpExport(args[1:])
+		}
+		if len(args) >= 1 && args[0] == "pick" {
+			return a.warpPick(args[1:])
 		}
 		return errUsage
 	case "ota":
@@ -737,6 +795,113 @@ func (a *app) warpRegister(args []string) error {
 	return nil
 }
 
+// warpMasqueRegister: заводит отдельное MASQUE-устройство WARP. Транспорт не переключается: это settings set warp.transport masque.
+func (a *app) warpMasqueRegister(args []string) error {
+	fs := flag.NewFlagSet("warp masque register", flag.ContinueOnError)
+	fs.SetOutput(a.env.Err)
+	force := fs.Bool("force", false, "заменить уже зарегистрированное MASQUE-устройство")
+	proxy := fs.String("proxy", "", "socks5/http-прокси для регистрации, если прямой путь закрыт")
+	if err := fs.Parse(args); err != nil {
+		return errUsage
+	}
+	var r map[string]any
+	if err := a.call("POST", "/v1/warp/masque/register", map[string]any{"replace": *force, "proxy": *proxy}, &r); err != nil {
+		return err
+	}
+	if !a.show(r) {
+		fmt.Fprintln(a.env.Out, "WARP MASQUE: устройство зарегистрировано (проверка: brodctl warp masque probe; включить: brodctl settings set warp.transport masque)")
+	}
+	return nil
+}
+
+// listFlag — повторяемый флаг со списком значений.
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+// warpMasquePick: перебор эндпоинт × SNI × версия HTTP; печатает рабочие сочетания по качеству.
+func (a *app) warpMasquePick(args []string) error {
+	fs := flag.NewFlagSet("warp masque pick", flag.ContinueOnError)
+	fs.SetOutput(a.env.Err)
+	apply := fs.Bool("apply", false, "лучшее сохранить в warp.masque_* (ядро пересоздаётся, если выбран транспорт masque)")
+	var hosts listFlag
+	fs.Var(&hosts, "host", "дополнительный адрес эндпоинта (можно несколько раз)")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return errUsage
+	}
+	var r struct {
+		Candidates []struct {
+			Host      string `json:"host"`
+			SNI       string `json:"sni"`
+			VHTTP     string `json:"vhttp"`
+			OK        bool   `json:"ok"`
+			LatencyMs int64  `json:"latency_ms"`
+			Class     string `json:"class"`
+		} `json:"candidates"`
+		Applied bool              `json:"applied"`
+		H3OK    bool              `json:"h3_ok"`
+		H2OK    bool              `json:"h2_ok"`
+		Best    map[string]any    `json:"best"`
+		Set     map[string]string `json:"settings"`
+	}
+	if err := a.call("POST", "/v1/warp/masque/pick", map[string]any{"apply": *apply, "hosts": []string(hosts)}, &r); err != nil {
+		return err
+	}
+	if a.show(r) {
+		return nil
+	}
+	for _, c := range r.Candidates {
+		sni := c.SNI
+		if sni == "" {
+			sni = "(умолчание движка)"
+		}
+		if c.OK {
+			fmt.Fprintf(a.env.Out, "  ok    %-4s %5d мс  %s  %s\n", c.VHTTP, c.LatencyMs, c.Host, sni)
+		} else {
+			fmt.Fprintf(a.env.Out, "  нет   %-4s %-9s  %s  %s\n", c.VHTTP, c.Class, c.Host, sni)
+		}
+	}
+	fmt.Fprintf(a.env.Out, "h3: %s, h2: %s\n", okWord(r.H3OK), okWord(r.H2OK))
+	switch {
+	case r.Best == nil:
+		fmt.Fprintln(a.env.Out, "WARP MASQUE: рабочих сочетаний на этой сети нет (повторите: рукопожатие нестабильно; либо сеть режет и h3, и h2)")
+	case r.Applied:
+		fmt.Fprintf(a.env.Out, "WARP MASQUE: лучшее применено (%s)\n", fmtSettingsMap(r.Set))
+	default:
+		fmt.Fprintf(a.env.Out, "WARP MASQUE: лучшее — %s (применить: warp masque pick -apply)\n", fmtSettingsMap(r.Set))
+	}
+	return nil
+}
+
+// fmtSettingsMap печатает настройки «ключ=значение» по алфавиту; пустое значение — «умолчание» (так записывается «не задано»).
+func fmtSettingsMap(m map[string]string) string {
+	if len(m) == 0 {
+		return "настройки не меняются"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := m[k]
+		if v == "" {
+			v = "умолчание"
+		}
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func okWord(ok bool) string {
+	if ok {
+		return "работает"
+	}
+	return "нет"
+}
+
 // warpImport: загружает готовый файл аккаунта (warp-account.json) и перезапускает ядро.
 func (a *app) warpImport(args []string) error {
 	fs := flag.NewFlagSet("warp import", flag.ContinueOnError)
@@ -756,6 +921,140 @@ func (a *app) warpImport(args []string) error {
 	if !a.show(r) {
 		fmt.Fprintln(a.env.Out, "WARP: аккаунт загружен, ядро перезапущено (проверка: brodctl warp probe)")
 	}
+	return nil
+}
+
+// warpAWG: warp awg set КЛЮЧ=ЗНАЧЕНИЕ... задаёт свои параметры AmneziaWG, warp awg clear их убирает. Значения в вывод не попадают.
+func (a *app) warpAWG(sub string, args []string) error {
+	awg := map[string]string{}
+	if sub == "clear" {
+		if len(args) != 0 {
+			return errUsage
+		}
+	} else {
+		if len(args) == 0 {
+			return errUsage
+		}
+		for _, kv := range args {
+			k, v, ok := strings.Cut(kv, "=")
+			k = strings.ToLower(strings.TrimSpace(k))
+			if !ok || k == "" {
+				return errUsage
+			}
+			awg[k] = v
+		}
+	}
+	var r map[string]any
+	if err := a.call("PUT", "/v1/warp/awg", map[string]any{"awg": awg}, &r); err != nil {
+		return err
+	}
+	if !a.show(r) {
+		if sub == "clear" {
+			fmt.Fprintln(a.env.Out, "WARP: свои параметры AmneziaWG убраны, встроенная маскировка возвращена, ядро перезапущено")
+		} else {
+			fmt.Fprintf(a.env.Out, "WARP: параметры AmneziaWG заданы (%d), ядро перезапущено (проверка: brodctl warp probe)\n", len(awg))
+		}
+	}
+	return nil
+}
+
+// warpExport выгружает профиль wg-quick (AmneziaWG) из аккаунта WARP. Без -o печатает в stdout; с -o пишет файл с правами 0600 (в нём приватный ключ).
+func (a *app) warpExport(args []string) error {
+	fs := flag.NewFlagSet("warp export", flag.ContinueOnError)
+	fs.SetOutput(a.env.Err)
+	mask := fs.String("mask", "dns", "маска I1: dns, stun, quic, sip или none (обычный WireGuard)")
+	browser := fs.String("browser", "", "ClientHello для маски quic: chrome, firefox, curl (по умолчанию chrome)")
+	domain := fs.String("domain", "", "имя в DNS-запросе маски dns (по умолчанию yandex.ru)")
+	endpoint := fs.String("endpoint", "", "адрес сервера (по умолчанию 162.159.192.1)")
+	port := fs.Uint("port", 0, "порт (по умолчанию 4500; для none 2408)")
+	mtu := fs.Uint("mtu", 0, "MTU (по умолчанию 1280)")
+	v4 := fs.Bool("ipv4", false, "только IPv4")
+	out := fs.String("o", "", "записать в файл")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return errUsage
+	}
+	if *port > 65535 || *mtu > 65535 {
+		return errUsage
+	}
+	var r struct {
+		Conf string `json:"conf"`
+	}
+	body := map[string]any{"mask": *mask, "domain": *domain, "endpoint": *endpoint, "port": *port, "mtu": *mtu, "ipv4_only": *v4, "browser": *browser}
+	if err := a.call("POST", "/v1/warp/profile", body, &r); err != nil {
+		return err
+	}
+	if *out != "" {
+		if err := os.WriteFile(*out, []byte(r.Conf), 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.env.Out, "профиль записан в %s (внутри приватный ключ аккаунта WARP: не публикуйте файл)\n", *out)
+		return nil
+	}
+	fmt.Fprint(a.env.Out, r.Conf)
+	fmt.Fprintln(a.env.Err, "внимание: в профиле приватный ключ аккаунта WARP, отдавайте его только тому, кому доверяете")
+	return nil
+}
+
+// warpPick: подобрать профиль WARP под сеть этого компьютера и выдать .conf лучшего (минуты; приватный ключ аккаунта внутри).
+func (a *app) warpPick(args []string) error {
+	fs := flag.NewFlagSet("warp pick", flag.ContinueOnError)
+	fs.SetOutput(a.env.Err)
+	top := fs.Int("top", 5, "сколько лучших профилей показать")
+	domain := fs.String("domain", "", "имя маски (по умолчанию имя из настроек подбора)")
+	browser := fs.String("browser", "", "ClientHello для маски quic: chrome, firefox, curl")
+	v4 := fs.Bool("ipv4", false, "только IPv4")
+	out := fs.String("o", "", "записать .conf в файл (иначе в stdout, а таблица в stderr)")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *top < 1 {
+		return errUsage
+	}
+	var r struct {
+		Tried  int `json:"tried"`
+		Ranked []struct {
+			Profile struct {
+				Endpoint string `json:"endpoint"`
+				Port     int    `json:"port"`
+				Mask     string `json:"mask"`
+			} `json:"profile"`
+			Stable    int   `json:"stable"`
+			LatencyMs int64 `json:"latency_ms"`
+		} `json:"ranked"`
+		Best *struct {
+			Profile struct {
+				Endpoint string `json:"endpoint"`
+				Port     int    `json:"port"`
+				Mask     string `json:"mask"`
+			} `json:"profile"`
+		} `json:"best"`
+		Conf string `json:"conf"`
+		Note string `json:"note"`
+	}
+	fmt.Fprintln(a.env.Err, "подбираю профиль WARP под сеть этого компьютера (до нескольких минут)…")
+	if err := a.call("POST", "/v1/warp/pick", map[string]any{"top": *top, "domain": *domain, "ipv4_only": *v4, "browser": *browser}, &r); err != nil {
+		return err
+	}
+	table := a.env.Out
+	if *out == "" {
+		table = a.env.Err
+	}
+	fmt.Fprintf(table, "проверено профилей: %d, рабочих показано: %d\n", r.Tried, len(r.Ranked))
+	for i, p := range r.Ranked {
+		fmt.Fprintf(table, "  %d. %s:%d маска %s, %d мс, устойчивость %d\n", i+1, p.Profile.Endpoint, p.Profile.Port, p.Profile.Mask, p.LatencyMs, p.Stable)
+	}
+	if r.Note != "" {
+		fmt.Fprintln(table, r.Note)
+	}
+	if r.Conf == "" {
+		return fmt.Errorf("профиль для выдачи не найден")
+	}
+	if *out != "" {
+		if err := os.WriteFile(*out, []byte(r.Conf), 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.env.Out, "лучший профиль записан в %s (внутри приватный ключ аккаунта WARP: не публикуйте файл)\n", *out)
+		return nil
+	}
+	fmt.Fprint(a.env.Out, r.Conf)
+	fmt.Fprintln(a.env.Err, "внимание: в профиле приватный ключ аккаунта WARP, отдавайте его только тому, кому доверяете")
 	return nil
 }
 
@@ -949,11 +1248,35 @@ func (a *app) sources(args []string) error {
 		fs.SetOutput(a.env.Err)
 		prio := fs.Int("prio", 1, "приоритет (меньше = раньше)")
 		mirror := fs.String("mirror", "", "запасной адрес")
+		ua := fs.String("ua", "", "свой User-Agent источника (пусто = стандартный)")
+		hwid := fs.Bool("hwid", false, "отправлять HWID устройства (x-hwid, x-device-os, x-ver-os, x-device-model): сервер подписки сможет отличать это устройство")
 		pos := reorder(fs, args[1:])
 		if len(pos) != 2 {
 			return errUsage
 		}
-		return a.ok("POST", "/v1/sources", map[string]any{"name": pos[0], "url": pos[1], "priority": *prio, "mirror": *mirror})
+		return a.ok("POST", "/v1/sources", map[string]any{"name": pos[0], "url": pos[1], "priority": *prio, "mirror": *mirror, "user_agent": *ua, "hwid": *hwid})
+	case "options":
+		fs := flag.NewFlagSet("sources options", flag.ContinueOnError)
+		fs.SetOutput(a.env.Err)
+		ua := fs.String("ua", "", "свой User-Agent источника (пусто = стандартный)")
+		hwid := fs.Bool("hwid", false, "отправлять HWID устройства: сервер подписки сможет отличать это устройство")
+		pos := reorder(fs, args[1:])
+		if len(pos) != 1 {
+			return errUsage
+		}
+		return a.ok("POST", "/v1/sources/"+url.PathEscape(pos[0])+"/options", map[string]any{"user_agent": *ua, "hwid": *hwid})
+	case "profile":
+		if len(args) != 3 {
+			return errUsage
+		}
+		id := ""
+		if r := args[2]; r != "none" && r != "-" {
+			var err error
+			if id, err = a.profileID(r); err != nil {
+				return err
+			}
+		}
+		return a.ok("PUT", "/v1/sources/"+url.PathEscape(args[1])+"/route-profile", map[string]string{"profile": id})
 	case "enable", "disable":
 		if len(args) != 2 {
 			return errUsage

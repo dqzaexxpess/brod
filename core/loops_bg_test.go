@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -249,7 +250,12 @@ func newWarpAutoRig(t *testing.T) *warpAutoRig {
 
 func (r *warpAutoRig) quiet(t *testing.T, what string) {
 	t.Helper()
-	time.Sleep(80 * time.Millisecond)
+	r.quietFor(t, 80*time.Millisecond, what)
+}
+
+func (r *warpAutoRig) quietFor(t *testing.T, d time.Duration, what string) {
+	t.Helper()
+	time.Sleep(d)
 	if r.scans.Load() != 0 || r.applied.Load() != 0 {
 		t.Fatalf("%s: подбор=%d, применений=%d", what, r.scans.Load(), r.applied.Load())
 	}
@@ -364,4 +370,74 @@ func TestWarpAutoLoopRememberedSameKeepsRunning(t *testing.T) {
 		t.Fatal("цикл вышел")
 	default:
 	}
+}
+
+// Сеть сменилась и продержалась два такта, профиль прежний: ядро пересоздаётся ровно один раз, цикл выходит.
+func TestWarpAutoLoopNetChangeRestartsCoreOnce(t *testing.T) {
+	r := newWarpAutoRig(t)
+	c := r.c
+	c.warpChecked.Store(true)
+	c.warpLastOK.Store(true) // WARP «отвечает» по устаревшей проверке: подбор не нужен
+	_, done := runLoop(t, c.warpAutoLoop)
+	r.quiet(t, "сеть не менялась")
+	r.net.Store("wifi:2")
+	select {
+	case <-done:
+	case <-time.After(loopWait):
+		t.Fatal("цикл не вышел после пересоздания ядра")
+	}
+	eventually(t, "пересоздание ядра", func() bool { return r.applied.Load() == 1 })
+	if r.scans.Load() != 0 {
+		t.Fatal("подбор при отвечающем WARP не нужен")
+	}
+	if _, ok, _ := c.st.Setting(warpNetRestartKey); !ok {
+		t.Fatal("время пересоздания не записано")
+	}
+}
+
+// Дребезг: сеть вернулась до второго такта — перезапуска нет; частые смены не чаще warpNetRestartEvery; «нет сети» и возврат на ту же сеть не считаются сменой.
+func TestWarpAutoLoopNetChangeDebounceAndRateLimit(t *testing.T) {
+	r := newWarpAutoRig(t)
+	c := r.c
+	old := warpAutoTick
+	warpAutoTick = 30 * time.Millisecond
+	t.Cleanup(func() { warpAutoTick = old })
+	c.warpChecked.Store(true)
+	c.warpLastOK.Store(true)
+	_, done := runLoop(t, c.warpAutoLoop)
+	time.Sleep(100 * time.Millisecond) // цикл запомнил исходную сеть
+	r.net.Store("wifi:2")              // мигнуло и вернулось в пределах одного такта
+	time.Sleep(2 * time.Millisecond)
+	r.net.Store("cell:1")
+	r.quietFor(t, 150*time.Millisecond, "дребезг")
+	r.net.Store("offline")
+	r.quietFor(t, 150*time.Millisecond, "нет сети")
+	r.net.Store("cell:1")
+	r.quietFor(t, 150*time.Millisecond, "возврат на ту же сеть после «нет сети»")
+	// недавний перезапуск: новая смена его не повторяет
+	_ = c.st.SetSetting(warpNetRestartKey, strconv.FormatInt(time.Now().Unix(), 10))
+	r.net.Store("wifi:4")
+	r.quietFor(t, 150*time.Millisecond, "слишком рано после прошлого пересоздания")
+	select {
+	case <-done:
+		t.Fatal("цикл вышел")
+	default:
+	}
+	// срок вышел: пересоздание идёт
+	_ = c.st.SetSetting(warpNetRestartKey, strconv.FormatInt(time.Now().Add(-2*warpNetRestartEvery).Unix(), 10))
+	r.net.Store("wifi:5")
+	eventually(t, "пересоздание после срока", func() bool { return r.applied.Load() == 1 })
+}
+
+// Во время подбора смена сети ядро не трогает.
+func TestWarpRestartForNetSkipsDuringScan(t *testing.T) {
+	r := newWarpAutoRig(t)
+	c := r.c
+	c.wsMu.Lock()
+	c.wsRunning = true
+	c.wsMu.Unlock()
+	if c.warpRestartForNet() {
+		t.Fatal("пересоздание во время подбора")
+	}
+	r.quiet(t, "подбор идёт")
 }

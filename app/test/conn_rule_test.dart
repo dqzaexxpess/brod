@@ -9,6 +9,7 @@ ConnDto conn(String dest, {String network = 'udp', String process = ''}) =>
 void main() {
   modelTests();
   directTests();
+  ruleLabelTests();
   test('адрес и порт разбираются, в том числе IPv6', () {
     expect(splitDest('104.29.153.159:19313')!.port, 19313);
     expect(splitDest('[2001:db8::1]:443')!.host, '2001:db8::1');
@@ -87,5 +88,17 @@ void modelTests() {
     // повтор не плодит дубль
     await m.sendConnViaExit(back);
     expect(api.saved.length, 2);
+  });
+}
+
+void ruleLabelTests() {
+  test('сработавшее правило соединения: разбор и подпись; старый демон без поля — пусто', () {
+    final j = {'id': '1', 'network': 'tcp', 'dest': 'a.com:443', 'route': 'proxy', 'node': 'n', 'started': '2026-01-01T00:00:00Z'};
+    expect(ConnDto.fromJson(j).ruleLabel, '');
+    final u = ConnDto.fromJson({...j, 'rule_layer': 'user', 'rule_no': 3, 'rule_title': 'Мои', 'rule_text': 'domain_suffix=[a.com]'});
+    expect(u.ruleLabel, 'правило №3 «Мои»');
+    expect(u.ruleText, 'domain_suffix=[a.com]');
+    expect(ConnDto.fromJson({...j, 'rule_layer': 'user', 'rule_no': 1}).ruleLabel, 'правило №1');
+    expect(ConnDto.fromJson({...j, 'rule_layer': 'builtin'}).ruleLabel, 'встроенное правило или список');
   });
 }

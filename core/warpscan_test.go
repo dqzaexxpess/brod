@@ -381,3 +381,77 @@ func TestWarpDownMinutes(t *testing.T) {
 		t.Fatal("WARP снова отвечает, а минуты остались")
 	}
 }
+
+// Набор кандидатов подбора: есть профиль, который работает у пользователя за жёстким провайдером (162.159.192.1:4500 с маской dns), есть порт 1701,
+// нет повторов, порядок масок quic, dns, none.
+func TestWarpCandidatesIncludeDNSMask(t *testing.T) {
+	seen := map[WarpProfile]bool{}
+	for _, p := range warpScanCandidates {
+		if seen[p] {
+			t.Fatalf("повтор кандидата: %+v", p)
+		}
+		seen[p] = true
+	}
+	if !seen[WarpProfile{Endpoint: "162.159.192.1", Port: 4500, Mask: "dns"}] {
+		t.Error("нет 162.159.192.1:4500 с маской dns")
+	}
+	if !seen[WarpProfile{Endpoint: "162.159.192.1", Port: 1701, Mask: "quic"}] {
+		t.Error("нет порта 1701")
+	}
+	order := map[string]int{"quic": 0, "dns": 1, "none": 2}
+	last := -1
+	for _, p := range warpScanCandidates {
+		o, ok := order[p.Mask]
+		if !ok || o < last {
+			t.Fatalf("порядок масок нарушен на %+v", p)
+		}
+		last = o
+	}
+	if n := len(warpScanCandidates); n < 100 || n > 140 {
+		t.Errorf("кандидатов %d, ожидалось 100–140 (подбор не должен разрастаться)", n)
+	}
+}
+
+// Источник профиля: автоматика пишет warp.profile_source=auto и /v1/warp отдаёт auto_profile; ввод пользователя помечает профиль ручным.
+func TestWarpProfileSource(t *testing.T) {
+	c := newCore(t, t.TempDir())
+	t.Cleanup(func() { c.Close() })
+	c.cfg.NetID = func() string { return "wifi:1" }
+	c.cfg.OnWarpProfile = func() {}
+	if c.WarpState().AutoProfile {
+		t.Fatal("пустые настройки: auto_profile")
+	}
+	want := WarpProfile{Endpoint: "188.114.97.9", Port: 987, Mask: "quic"}
+	c.applyWarpProfile(want)
+	st := c.WarpState()
+	if !st.AutoProfile || st.Manual[SetWarpEndpoint] != want.Endpoint {
+		t.Fatalf("после автоматики: auto=%v manual=%v", st.AutoProfile, st.Manual)
+	}
+	if err := c.SetWarpParams(map[string]string{SetWarpMaskHost: "www.google.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.WarpState().AutoProfile {
+		t.Fatal("mask_host не относится к профилю: пометка должна остаться")
+	}
+	if err := c.SetWarpParams(map[string]string{SetWarpEndpoint: "1.1.1.1", SetWarpPort: "2408"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.WarpState(); st.AutoProfile || st.Manual[SetWarpEndpoint] != "1.1.1.1" {
+		t.Fatalf("после ручного ввода: auto=%v manual=%v", st.AutoProfile, st.Manual)
+	}
+	writeWarpProfile(c.st, want)
+	if !c.WarpState().AutoProfile {
+		t.Fatal("автоматика снова записала профиль")
+	}
+	if err := c.SetSetting(SetWarpPort, "2408", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if c.WarpState().AutoProfile {
+		t.Fatal("правка через настройки — тоже ручная")
+	}
+	writeWarpProfile(c.st, want)
+	c.ResetWarpProfile()
+	if st := c.WarpState(); st.AutoProfile || len(st.Manual) != 0 {
+		t.Fatalf("после сброса: %v", st)
+	}
+}

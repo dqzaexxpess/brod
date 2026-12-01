@@ -61,6 +61,38 @@ func stabilityBonus(st store.Stability) float64 {
 	return b
 }
 
+// orderByScore переставляет идентификаторы по убыванию оценки; те, у кого оценки нет, идут в конце в прежнем порядке.
+func orderByScore(ids []string, score map[string]float64) []string {
+	out := append([]string(nil), ids...)
+	sort.SliceStable(out, func(i, j int) bool {
+		si, oki := score[out[i]]
+		sj, okj := score[out[j]]
+		if oki != okj {
+			return oki
+		}
+		return oki && si > sj
+	})
+	return out
+}
+
+// rankAlternatives упорядочивает запасные для автозамены «лучший первым» тем же рангом, что и «Подключиться к лучшему» (скорость, пинг, чистота,
+// стабильность по истории), а не порядком, в котором они были собраны: раньше автозамена брала первый живой из списка запасных, и изредка это был
+// узел заметно хуже тех, что рядом в списке. Если ранг получить нельзя, остаётся прежний порядок.
+func (c *Core) rankAlternatives(ids []string) []string {
+	if len(ids) < 2 {
+		return ids
+	}
+	best, err := c.BestNodes(0)
+	if err != nil || len(best) == 0 {
+		return ids
+	}
+	pos := make(map[string]float64, len(best))
+	for i, v := range best {
+		pos[v.ID] = float64(len(best) - i) // BestNodes уже отсортирован: больший вес у того, кто выше
+	}
+	return orderByScore(ids, pos)
+}
+
 // BestNodes возвращает живые узлы в порядке «лучший первым».
 func (c *Core) BestNodes(limit int) ([]NodeView, error) {
 	views, err := c.Nodes(NodesQuery{Alive: true, Limit: 400})
@@ -74,6 +106,16 @@ func (c *Core) BestNodes(limit int) ([]NodeView, error) {
 		}
 	}
 	views = kept
+	if c.AvoidRU() {
+		ru := c.ruExitNodes()
+		kept = views[:0]
+		for _, v := range views {
+			if !ru[v.ID] {
+				kept = append(kept, v)
+			}
+		}
+		views = kept
+	}
 	score := make(map[string]float64, len(views))
 	ids := make([]string, len(views))
 	for i, v := range views {

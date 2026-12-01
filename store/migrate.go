@@ -183,6 +183,19 @@ CREATE TABLE node_udp (
   median_ms INTEGER NOT NULL,
   at        INTEGER NOT NULL           -- unix-секунды
 );`,
+	// свой User-Agent источника и отправка HWID (заголовки x-hwid и др.; выключена по умолчанию). Старые источники остаются как были
+	`
+ALTER TABLE sources ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';
+ALTER TABLE sources ADD COLUMN hwid INTEGER NOT NULL DEFAULT 0;`,
+	// трафик по программам за день (локальная статистика владельца, по умолчанию выключена; в отчёты и копии не попадает)
+	`
+CREATE TABLE traffic_apps (
+  day  TEXT NOT NULL,      -- YYYY-MM-DD по местному времени
+  app  TEXT NOT NULL,      -- имя процесса (пусто — движок процесс не определил)
+  up   INTEGER NOT NULL DEFAULT 0,
+  down INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, app)
+) WITHOUT ROWID;`,
 }
 
 func migrate(db *sql.DB) error {

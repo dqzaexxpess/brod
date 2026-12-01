@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -23,8 +24,10 @@ import (
 	switchout "brod/ext/switch"
 	"brod/nodeopts"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
@@ -115,7 +118,8 @@ var OutboundFlags = nodeopts.Flags{Tag: true, Detour: true}
 type Probe struct {
 	scope  *adapter.Scope // для WireGuard-узлов: область жизни endpoint'а, запущенного этой пробой
 	Out    adapter.Outbound
-	shared bool // outbound принадлежит движку (endpoint из конфига): Close его не закрывает
+	shared bool   // outbound принадлежит движку (endpoint из конфига): Close его не закрывает
+	unreg  func() // QUIC Opener: снять регистрацию пробного узла в охраннике (nil — не регистрировали)
 }
 
 // NewProbe создаёт outbound из JSON (формат sing-box-lx; поле tag необязательно).
@@ -124,6 +128,14 @@ func (e *Engine) NewProbe(raw []byte) (*Probe, error) {
 	if err != nil {
 		return nil, err
 	}
+	return e.newProbe(raw)
+}
+
+// NewOwnProbe создаёт пробный outbound из JSON, который собрал сам Brod (не из подписки и не от пользователя), без белого списка узлов:
+// в нём нет типов только для собственных выходов, например masque (WARP по MASQUE). Для данных извне только NewProbe.
+func (e *Engine) NewOwnProbe(raw []byte) (*Probe, error) { return e.newProbe(raw) }
+
+func (e *Engine) newProbe(raw []byte) (*Probe, error) {
 	var head struct {
 		Type string `json:"type"`
 	}
@@ -136,11 +148,15 @@ func (e *Engine) NewProbe(raw []byte) (*Probe, error) {
 	}
 	tag := fmt.Sprintf("probe-%d", e.seq.Add(1))
 	logger := e.box.LogFactory().NewLogger(tag)
+	unreg := e.registerOpenerNode(tag, raw) // QUIC Opener: проба идёт тем же вариантом, что боевой узел
 	out, err := e.outReg.CreateOutbound(e.ctx, e.box.Router(), logger, tag, ob.Type, ob.Options)
 	if err != nil {
+		if unreg != nil {
+			unreg()
+		}
 		return nil, fmt.Errorf("create: %w", err)
 	}
-	pr := &Probe{Out: out}
+	pr := &Probe{Out: out, unreg: unreg}
 	// часть протоколов (anytls и др.) создаёт рабочие структуры только в Start: без стадий запуска первый же Dial падает на nil
 	if lc, ok := out.(adapter.Lifecycle); ok {
 		scope := adapter.NewScope(e.ctx, logger)
@@ -148,6 +164,9 @@ func (e *Engine) NewProbe(raw []byte) (*Probe, error) {
 			if err := scope.Start(tag, lc, stage); err != nil {
 				_ = scope.Close()
 				_ = common.Close(out)
+				if unreg != nil {
+					unreg()
+				}
 				return nil, fmt.Errorf("start: %w", err)
 			}
 		}
@@ -163,6 +182,9 @@ func (p *Probe) Close() {
 	}
 	if !p.shared {
 		_ = common.Close(p.Out)
+	}
+	if p.unreg != nil {
+		p.unreg()
 	}
 }
 
@@ -183,7 +205,11 @@ func (p *Probe) DialContext(ctx context.Context, network, addr string) (conn net
 			conn, err = nil, fmt.Errorf("panic в драйвере %s: %v", p.Out.Type(), r)
 		}
 	}()
-	return p.Out.DialContext(ctx, network, M.ParseSocksaddr(addr))
+	conn, err = p.Out.DialContext(ctx, network, M.ParseSocksaddr(addr))
+	if err == nil && conn != nil && streamNetwork(network) {
+		conn = eofConn{conn} // обёрнутый io.EOF у hysteria2/tuic ломает crypto/tls и net/http, см. eofconn.go
+	}
+	return conn, err
 }
 
 // stallConn ограничивает простой чтения: именно так проявляется заморозка ТСПУ (данные пошли и встали).
@@ -250,7 +276,11 @@ func (e *Engine) add(raw []byte) (string, error) {
 		return "", fmt.Errorf("decode: %w", err)
 	}
 	logger := e.box.LogFactory().NewLogger("node/" + ob.Tag)
+	unreg := e.registerOpenerNode(ob.Tag, raw) // QUIC Opener: узел регистрируется до создания, иначе охранник его не найдёт
 	if err := e.box.Outbound().Create(e.ctx, e.box.Router(), logger, ob.Tag, ob.Type, ob.Options); err != nil {
+		if unreg != nil {
+			unreg()
+		}
 		return "", err
 	}
 	out, _ := e.box.Outbound().Outbound(ob.Tag)
@@ -259,6 +289,9 @@ func (e *Engine) add(raw []byte) (string, error) {
 		if err := startAll(scope, ob.Tag, lc); err != nil {
 			_ = scope.Close()
 			_ = e.box.Outbound().Remove(ob.Tag)
+			if unreg != nil {
+				unreg()
+			}
 			return "", fmt.Errorf("start: %w", err)
 		}
 		e.scopesMu.Lock()
@@ -315,6 +348,9 @@ func (e *Engine) Remove(tag string) error {
 	}
 	if err := e.box.Outbound().Remove(tag); err != nil {
 		return err
+	}
+	if r := e.openerRegistrar(); r != nil {
+		r.UnregisterNode(tag)
 	}
 	e.scopesMu.Lock()
 	scope := e.scopes[tag]
@@ -443,4 +479,82 @@ func ValidateConfig(raw []byte) error {
 		return fmt.Errorf("box.New: %w", err)
 	}
 	return b.Close()
+}
+
+// RouteQuery — условный запрос к таблице маршрута движка: без настоящего соединения и без DNS.
+type RouteQuery struct {
+	Inbound     string // тег входа (tun-in): от него зависят правила sniff и «inbound»
+	Domain      string // имя назначения (то, что движок получил бы из sniff)
+	Addr        netip.Addr
+	Port        uint16
+	Network     string // tcp | udp
+	ProcessPath string // путь исполняемого файла; для условий по имени процесса достаточно имени файла
+}
+
+// RouteHit — итог: какое правило таблицы движка выбрано.
+type RouteHit struct {
+	Index    int    // номер правила в таблице маршрута; -1 — ни одно не подошло (сработает route.final)
+	Rule     string // описание правила от движка (условия)
+	Action   string // route | reject | hijack-dns | bypass
+	Outbound string // тег выхода для route
+	Method   string // для reject: default | drop
+}
+
+// MatchRoute прогоняет запрос по таблице маршрута тем же Match, что и боевое соединение (route.matchRule): первое правило с
+// окончательным действием побеждает, sniff/resolve/route-options пропускаются. Движок не делает ничего сетевого: имя не резолвится,
+// поэтому правила по адресу для запроса с одним доменом не совпадают (вызывающий сообщает об этом отдельно).
+func (e *Engine) MatchRoute(q RouteQuery) RouteHit {
+	md := adapter.InboundContext{Inbound: q.Inbound, Network: q.Network, Domain: q.Domain}
+	switch {
+	case q.Addr.IsValid():
+		md.Destination = M.SocksaddrFrom(q.Addr, q.Port)
+		md.IPVersion = 4
+		if q.Addr.Is6() {
+			md.IPVersion = 6
+		}
+	case q.Domain != "":
+		md.Destination = M.Socksaddr{Fqdn: q.Domain, Port: q.Port}
+	}
+	if q.ProcessPath != "" {
+		md.ProcessInfo = &adapter.ConnectionOwner{ProcessPath: q.ProcessPath}
+	}
+	for i, r := range e.box.Router().Rules() {
+		md.ResetRuleCache()
+		if !r.Match(&md) {
+			continue
+		}
+		switch a := r.Action().(type) {
+		case *R.RuleActionRoute:
+			return RouteHit{Index: i, Rule: r.String(), Action: C.RuleActionTypeRoute, Outbound: a.Outbound}
+		case *R.RuleActionReject:
+			return RouteHit{Index: i, Rule: r.String(), Action: C.RuleActionTypeReject, Method: a.Method}
+		case *R.RuleActionHijackDNS:
+			return RouteHit{Index: i, Rule: r.String(), Action: C.RuleActionTypeHijackDNS}
+		case *R.RuleActionBypass:
+			if a.Outbound != "" {
+				return RouteHit{Index: i, Rule: r.String(), Action: C.RuleActionTypeBypass, Outbound: a.Outbound}
+			}
+		}
+	}
+	return RouteHit{Index: -1}
+}
+
+// RuleIndex возвращает номер правила r в таблице маршрута движка (-1, если его там нет): так соединение, у которого движок запомнил
+// сработавшее правило, связывается с правилом конфига.
+func (e *Engine) RuleIndex(r adapter.Rule) int {
+	for i, x := range e.box.Router().Rules() {
+		if x == r {
+			return i
+		}
+	}
+	return -1
+}
+
+// RuleAt возвращает правило таблицы маршрута по номеру (nil, если номер вне таблицы).
+func (e *Engine) RuleAt(i int) adapter.Rule {
+	rs := e.box.Router().Rules()
+	if i < 0 || i >= len(rs) {
+		return nil
+	}
+	return rs[i]
 }

@@ -92,6 +92,11 @@ type Source struct {
 	URL      string
 	Mirror   string // запасной путь, если основной недоступен (источники GitHub могут быть заблокированы)
 	Priority int    // меньше = раньше: курируемые небольшие списки проверяются первыми, большие дампы — следом
+	// UserAgent — свой User-Agent запроса (пусто = стандартный клиента Go, как раньше).
+	UserAgent string
+	// Headers — дополнительные заголовки запроса (HWID и сведения об устройстве). Уходят только на адрес источника и зеркала: при
+	// переадресации на другой хост они снимаются, чтобы идентификатор устройства не попал третьей стороне.
+	Headers map[string]string
 	// Known — база уже содержит последнее содержимое источника (прошлый разбор удался): при ответе «не изменилось» (304) тело не
 	// читается и не разбирается, результат приходит с NotModified и без ссылок.
 	Known bool
@@ -194,9 +199,9 @@ func fetchOne(ctx context.Context, s Source, timeout time.Duration, cacheDir str
 	etag, _ := os.ReadFile(base + ".etag")
 	var hdr http.Header
 	inCache := false // тело лежит в файле кэша (для Lazy)
-	body, notMod, err := get(ctx, client, s.URL, timeout, string(etag), base+".etag", &hdr)
+	body, notMod, err := get(ctx, client, s, s.URL, timeout, string(etag), base+".etag", &hdr)
 	if err != nil && s.Mirror != "" {
-		body, notMod, err = get(ctx, client, s.Mirror, timeout, "", "", &hdr)
+		body, notMod, err = get(ctx, client, s, s.Mirror, timeout, "", "", &hdr)
 		r.FromMirror = err == nil
 	}
 	switch {
@@ -211,7 +216,7 @@ func fetchOne(ctx context.Context, s Source, timeout time.Duration, cacheDir str
 		if err != nil { // etag есть, а файла кэша нет (запись тела не удалась): сбрасываем etag и качаем заново, иначе источник застрянет на 304
 			_ = os.Remove(base + ".etag")
 			r.NotModified = false
-			body, _, err = get(ctx, client, s.URL, timeout, "", base+".etag", &hdr)
+			body, _, err = get(ctx, client, s, s.URL, timeout, "", base+".etag", &hdr)
 			if err == nil {
 				inCache = os.WriteFile(base+".txt", body, 0o600) == nil
 			}
@@ -296,13 +301,45 @@ func linesWithLinks(text string) []string {
 	return out
 }
 
-func get(ctx context.Context, client *http.Client, url string, timeout time.Duration, etag, etagPath string, hdr *http.Header) ([]byte, bool, error) {
+// withSourceHeaders ставит на запрос User-Agent и заголовки источника; client при этом копируется, если нужно снимать заголовки
+// на чужом хосте при переадресации.
+func withSourceHeaders(req *http.Request, client *http.Client, s Source) *http.Client {
+	if s.UserAgent != "" {
+		req.Header.Set("User-Agent", s.UserAgent)
+	}
+	if len(s.Headers) == 0 {
+		return client
+	}
+	for k, v := range s.Headers {
+		req.Header.Set(k, v)
+	}
+	c := *client
+	prev := client.CheckRedirect
+	c.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if len(via) > 0 && r.URL.Host != via[0].URL.Host {
+			for k := range s.Headers {
+				r.Header.Del(k)
+			}
+		}
+		if prev != nil {
+			return prev(r, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &c
+}
+
+func get(ctx context.Context, client *http.Client, s Source, url string, timeout time.Duration, etag, etagPath string, hdr *http.Header) ([]byte, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, err
 	}
+	client = withSourceHeaders(req, client, s)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}

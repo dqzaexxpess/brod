@@ -122,6 +122,7 @@ func (c *Core) liveStandby(ctx context.Context, from string) []Candidate {
 			cands = append(cands, r)
 		}
 	}
+	cands = c.withoutAvoidedRU(cands)
 	if len(cands) == 0 {
 		return nil
 	}

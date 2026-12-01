@@ -58,6 +58,10 @@ func (c *Core) AddOwn(text, initiator string) (OwnReport, error) {
 		}
 	}
 	c.invalidateCounts()
+	if rep.Added > 0 && c.baseCtx != nil { // сразу проверить новые серверы, не дожидаясь планового круга: состояние появится в списке за секунды
+		ids := append([]string(nil), rep.IDs...)
+		c.goLoop("check-new-own", func() { _, _ = c.CheckNow(c.baseCtx, CheckOptions{IDs: ids}, "auto") })
+	}
 	c.bus.Publish(store.Event{Kind: EvNode, Initiator: initiator, Detail: fmt.Sprintf("свои серверы: добавлено %d, уже были %d, не разобрано %d", rep.Added, rep.Duplicates, rep.Failed)})
 	return rep, nil
 }

@@ -145,3 +145,30 @@ func TestRulesetBlocksDNSBeforeLAN(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// MASQUE (WARP по CONNECT-IP) идёт на 162.159.198.x:443 по UDP (h3) и TCP (h2), WireGuard на :2408. Киллсвитч не привязан к портам и адресам
+// эндпоинтов WARP: сокеты движка (в том числе masque-outbound: он открывает их тем же диалером, что получает route.default_mark) разрешаются
+// по метке до любого drop. Тест фиксирует это: правило по метке стоит раньше drop и не ограничено ни портом, ни протоколом, а в наборе нет
+// порт-специфичных разрешений (их отсутствие и значит «любой порт движка»; добавить порт 2408 или 443 означало бы сузить, а не расширить).
+func TestRulesetEngineMarkCoversMasqueAndWireGuard(t *testing.T) {
+	rs, err := Ruleset(Config{Interface: "tun0", AllowLAN: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark := strings.Index(rs, "meta mark 0x62726f64 counter accept")
+	drop := strings.Index(rs, `counter drop comment "killswitch"`)
+	if mark < 0 || drop < 0 || mark > drop {
+		t.Fatalf("метка движка должна разрешаться раньше финального drop:\n%s", rs)
+	}
+	line := rs[mark : mark+strings.Index(rs[mark:], "\n")]
+	for _, bad := range []string{"dport", "sport", "tcp", "udp", "daddr"} {
+		if strings.Contains(line, bad) {
+			t.Fatalf("разрешение по метке ограничено (%s): %s", bad, line)
+		}
+	}
+	for _, port := range []string{"2408", "443"} {
+		if strings.Contains(rs, port) {
+			t.Fatalf("порт %s в наборе правил: разрешения по портам WARP не нужны и сузили бы набор", port)
+		}
+	}
+}

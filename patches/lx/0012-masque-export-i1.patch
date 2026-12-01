@@ -1,0 +1,139 @@
+diff --git a/transport/wireguard/masque_export_lx.go b/transport/wireguard/masque_export_lx.go
+new file mode 100644
+--- /dev/null
++++ b/transport/wireguard/masque_export_lx.go
+@@ -0,0 +1,24 @@
++//go:build with_awg
++
++package wireguard
++
++import "github.com/sagernet/sing-box/option"
++
++// MasqueI1 returns a ready-made AmneziaWG I1 signature (CPS string of
++// <b 0x...>/<r N>/<rc N>/<rd N> tags, the same text a .conf "I1 = ..." line
++// carries) for the id/ip/ib masquerade sugar: mask is one of quic|dns|sip|stun
++// (option ip), domain is the masquerade host (option id), browser is the quic
++// ClientHello flavour (option ib; empty = default, only valid for quic).
++//
++// It is a thin exported wrapper over masqueI1, so it runs exactly the same
++// validation and builds exactly the same packet shape as the endpoint does for
++// the id/ip/ib options. Intended for external tooling (profile generators) that
++// must emit a .conf whose I1 matches what the engine would build. Each call
++// draws fresh randomness (quic embeds a freshly generated ClientHello), so two
++// calls with the same input return different strings of the same structure.
++//
++// domain is required for quic; for dns/sip it is optional (a pseudo host is
++// generated when empty); stun ignores it. A set domain is always LDH-validated.
++func MasqueI1(mask, domain, browser string) (string, error) {
++	return masqueI1(option.AmneziaWGOptions{Ip: mask, Id: domain, Ib: browser})
++}
+diff --git a/transport/wireguard/masque_export_lx_test.go b/transport/wireguard/masque_export_lx_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/wireguard/masque_export_lx_test.go
+@@ -0,0 +1,105 @@
++//go:build with_awg
++
++package wireguard
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestMasqueI1Exported(t *testing.T) {
++	cases := []struct {
++		name, mask, domain, browser string
++		minLen                      int
++	}{
++		{"quic default", "quic", "example.com", "", 1000},
++		{"quic chrome", "quic", "example.com", "chrome", 1000},
++		{"quic firefox", "quic", "example.com", "firefox", 1000},
++		{"quic curl", "quic", "example.com", "curl", 1000},
++		{"quic upper-case mask", "QUIC", "example.com", "", 1000},
++		{"dns domain", "dns", "example.com", "", 20},
++		{"dns pseudo domain", "dns", "", "", 20},
++		{"sip domain", "sip", "example.com", "", 20},
++		{"sip pseudo host", "sip", "", "", 20},
++		{"stun", "stun", "", "", 10},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			i1, err := MasqueI1(tc.mask, tc.domain, tc.browser)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !strings.HasPrefix(i1, "<b 0x") && !strings.HasPrefix(i1, "<r ") {
++				t.Fatalf("unexpected prefix: %.40s", i1)
++			}
++			if len(i1) < tc.minLen {
++				t.Fatalf("too short: %d < %d", len(i1), tc.minLen)
++			}
++			if strings.ContainsAny(i1, "\r\n") {
++				t.Fatal("I1 must be a single line")
++			}
++			chain, err := parseCPS(i1)
++			if err != nil {
++				t.Fatalf("not a valid CPS: %v", err)
++			}
++			if out := chain.obfuscate(); len(out) == 0 {
++				t.Fatal("empty datagram")
++			}
++		})
++	}
++}
++
++// The wrapper must agree with the internal generators: dns with a fixed domain
++// has no per-call entropy in the static bytes; quic embeds a fresh ClientHello
++// per call, so only the datagram length is compared.
++func TestMasqueI1ExportedMatchesInternal(t *testing.T) {
++	a, err := MasqueI1("dns", "example.com", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := masqueDNSQueryCPS("example.com")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a != b {
++		t.Fatalf("dns mismatch:\n%s\n%s", a, b)
++	}
++	q1, err := MasqueI1("quic", "example.com", "chrome")
++	if err != nil {
++		t.Fatal(err)
++	}
++	q2, err := MasqueI1("quic", "example.com", "chrome")
++	if err != nil {
++		t.Fatal(err)
++	}
++	c1, err1 := parseCPS(q1)
++	c2, err2 := parseCPS(q2)
++	if err1 != nil || err2 != nil {
++		t.Fatal(err1, err2)
++	}
++	if len(c1.obfuscate()) != len(c2.obfuscate()) {
++		t.Fatal("quic datagram length differs between calls")
++	}
++}
++
++func TestMasqueI1ExportedErrors(t *testing.T) {
++	bad := []struct{ name, mask, domain, browser string }{
++		{"empty mask", "", "example.com", ""},
++		{"unknown mask", "http", "example.com", ""},
++		{"quic without domain", "quic", "", ""},
++		{"quic blank domain", "quic", "   ", ""},
++		{"bad domain chars", "quic", "exa mple.com", ""},
++		{"bad domain injection", "sip", "a.com\r\nVia: x", ""},
++		{"bad domain hyphen", "dns", "-a.com", ""},
++		{"unknown browser", "quic", "example.com", "safari"},
++		{"browser with dns", "dns", "example.com", "chrome"},
++		{"browser with stun", "stun", "", "chrome"},
++	}
++	for _, tc := range bad {
++		t.Run(tc.name, func(t *testing.T) {
++			if i1, err := MasqueI1(tc.mask, tc.domain, tc.browser); err == nil {
++				t.Fatalf("expected error, got %.60s", i1)
++			}
++		})
++	}
++}

@@ -32,7 +32,7 @@ void main() {
     await t.tap(find.text('Дальше'));
     await t.pump();
     expect(find.textContaining('WARP работает'), findsOneWidget);
-    expect(find.text('Подобрать для этой сети'), findsNothing);
+    expect(find.text('Подобрать под мою сеть'), findsNothing);
     await t.tap(find.text('Дальше'));
     await t.pump();
     expect(find.text('Подключиться к лучшему узлу'), findsOneWidget);
@@ -49,7 +49,7 @@ void main() {
     await _open(t, const WarpStateDto(enabled: true, down: true), () => done++);
     await t.tap(find.text('Дальше'));
     await t.pump();
-    expect(find.text('Подобрать для этой сети'), findsOneWidget);
+    expect(find.text('Подобрать под мою сеть'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
     await _open(t, const WarpStateDto(enabled: false), () => done++);
     await t.tap(find.text('Дальше'));
@@ -57,5 +57,19 @@ void main() {
     expect(find.text('Создать аккаунт ещё раз'), findsOneWidget);
     await t.tap(find.text('Пропустить'));
     expect(done, 1);
+  });
+
+  testWidgets('мастер: режим назван; MASQUE без устройства не считается готовым', (t) async {
+    await _open(t, const WarpStateDto(enabled: true, ownAwg: {'jc': '4'}), () {});
+    await t.tap(find.text('Дальше'));
+    await t.pump();
+    expect(find.textContaining('режим AmneziaWG'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+    await _open(t, const WarpStateDto(enabled: true, transport: 'masque', hasMasque: false), () {});
+    await t.tap(find.text('Дальше'));
+    await t.pump();
+    expect(find.textContaining('Аккаунт WARP не создался'), findsOneWidget);
+    expect(find.text('Подобрать под мою сеть'), findsNothing, reason: 'подбирать MASQUE без устройства нечем');
+    expect(find.text('Создать аккаунт ещё раз'), findsOneWidget);
   });
 }

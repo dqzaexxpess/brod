@@ -28,6 +28,7 @@ import (
 	"brod/internal/testport"
 	"brod/prober"
 	"brod/store"
+	"brod/warp"
 )
 
 type env struct {
@@ -146,6 +147,19 @@ func TestJSONOutputIsValid(t *testing.T) {
 		if !json.Valid([]byte(out)) {
 			t.Errorf("%v: не JSON: %s", args, out)
 		}
+	}
+}
+
+func TestSourcesUserAgentAndHWIDFlags(t *testing.T) {
+	e := setup(t)
+	e.must(t, "sources", "add", "ua1", "https://sub.example.org/p", "--ua", "Happ/1.0", "--hwid")
+	e.must(t, "sources", "options", "ua1", "--ua", "UA/2")
+	out := e.must(t, "--json", "sources")
+	if !strings.Contains(out, `"user_agent": "UA/2"`) && !strings.Contains(out, `"user_agent":"UA/2"`) {
+		t.Fatalf("sources: %s", out)
+	}
+	if strings.Contains(out, `"hwid": true`) || strings.Contains(out, `"hwid":true`) {
+		t.Fatalf("hwid должен быть выключен вызовом options без --hwid: %s", out)
 	}
 }
 
@@ -310,6 +324,34 @@ func TestRulesAndProfilesCommands(t *testing.T) {
 	}
 	e.must(t, "rules", "via")       // без VPN привязок нет, но команда работает
 	e.must(t, "rules", "countries") // и список стран (пустой)
+
+	// проверка правила и переключатель
+	tst := e.must(t, "rules", "test", "x.nl.example")
+	for _, want := range []string{"правило пользователя №2", "Действие: proxy", "страна NL"} {
+		if !strings.Contains(tst, want) {
+			t.Fatalf("rules test: нет %q:\n%s", want, tst)
+		}
+	}
+	if tst := e.must(t, "rules", "test", "x.ads.example"); !strings.Contains(tst, "нужно: protocol") { // условие по sniff по имени не проверить
+		t.Fatalf("зависящее правило не названо: %s", tst)
+	}
+	e.must(t, "rules", "disable", "2")
+	if tst := e.must(t, "rules", "test", "x.nl.example"); strings.Contains(tst, "правило пользователя") {
+		t.Fatalf("выключенное правило сработало: %s", tst)
+	}
+	if out := e.must(t, "rules", "export"); !strings.Contains(out, `"enabled": false`) {
+		t.Fatalf("после disable: %s", out)
+	}
+	e.must(t, "rules", "enable", "2")
+	if tst := e.must(t, "rules", "test", "x.nl.example"); !strings.Contains(tst, "правило пользователя №2") {
+		t.Fatalf("после enable: %s", tst)
+	}
+	if code, _, errs := e.run("rules", "disable", "нет-такого"); code != 1 || !strings.Contains(errs, "не найдено") {
+		t.Fatalf("disable несуществующего: %d %s", code, errs)
+	}
+	if code, _, _ := e.run("rules", "test"); code != 2 {
+		t.Fatalf("test без значения: код %d", code)
+	}
 	if code, _, errs := e.run("rules", "import", filepath.Join(t.TempDir(), "нет-такого.json")); code != 1 || !strings.Contains(errs, "ошибка") {
 		t.Fatalf("несуществующий файл: %d %s", code, errs)
 	}
@@ -369,6 +411,27 @@ func TestRulesAndProfilesCommands(t *testing.T) {
 	var js []map[string]any
 	if err := json.Unmarshal([]byte(e.must(t, "--json", "profiles")), &js); err != nil || len(js) < 2 {
 		t.Fatalf("--json: %v", err)
+	}
+
+	// привязка профиля к источнику и предложения подписок
+	e.must(t, "sources", "add", "bindsrc", "https://sub.example.org/b")
+	e.must(t, "profiles", "new", "Привязанный")
+	e.must(t, "sources", "profile", "bindsrc", "Привязанный")
+	if out := e.must(t, "profiles"); !strings.Contains(out, "bindsrc") {
+		t.Fatalf("привязка не видна в списке профилей: %s", out)
+	}
+	if code, _, errs := e.run("sources", "profile", "bindsrc", "нет-такого"); code != 1 || !strings.Contains(errs, "не найден") {
+		t.Fatalf("несуществующий профиль: %d %s", code, errs)
+	}
+	e.must(t, "sources", "profile", "bindsrc", "none")
+	if out := e.must(t, "profiles"); strings.Contains(out, "bindsrc") {
+		t.Fatalf("привязка не снялась: %s", out)
+	}
+	if out := e.must(t, "profiles", "offers"); !strings.Contains(out, "нет") {
+		t.Fatalf("предложения: %s", out)
+	}
+	if code, _, errs := e.run("profiles", "accept", "bindsrc"); code != 1 || !strings.Contains(errs, "нет") {
+		t.Fatalf("принять несуществующее предложение: %d %s", code, errs)
 	}
 }
 
@@ -433,5 +496,100 @@ func TestUDPCommandNeedsActiveNode(t *testing.T) {
 	code, _, errOut := e.run("udp")
 	if code == 0 || !strings.Contains(errOut, "активного узла нет") {
 		t.Fatalf("без активного узла замер UDP должен отказать: код %d, %q", code, errOut)
+	}
+}
+
+func TestServiceCheckCommandNeedsActiveNode(t *testing.T) {
+	e := setup(t)
+	code, _, errOut := e.run("service-check")
+	if code == 0 || !strings.Contains(errOut, "активного узла нет") {
+		t.Fatalf("без активного выхода проверка сервисов должна отказать: код %d, %q", code, errOut)
+	}
+	if code, _, _ := e.run("service-check", "x"); code != 2 {
+		t.Fatalf("лишний аргумент: код %d", code)
+	}
+}
+
+// brodctl warp export: профиль AmneziaWG из аккаунта WARP в stdout или в файл с правами 0600; без аккаунта и с плохой маской ошибка.
+func TestWarpExportCommand(t *testing.T) {
+	no := setup(t)
+	if code, _, errs := no.run("warp", "export"); code != 1 || !strings.Contains(errs, "400") {
+		t.Fatalf("без аккаунта: %d %s", code, errs)
+	}
+	e := setupWith(t, func(c *core.Config) {
+		c.WarpAccount = &warp.Account{PrivateKey: "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", PeerPublicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=", AddrV4: "10.9.9.2"}
+		c.WarpEndpoint, c.WarpMask = "192.0.2.1", "none"
+	})
+	out := e.must(t, "warp", "export", "-mask", "dns", "-domain", "ya.ru", "-ipv4")
+	for _, w := range []string{"[Interface]", "PrivateKey = yAnz5TF", "Endpoint = 162.159.192.1:4500", "I1 = <b 0x", "AllowedIPs = 0.0.0.0/0\n"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("нет %q:\n%s", w, out)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "warp.conf")
+	if msg := e.must(t, "warp", "export", "-mask", "none", "-o", path); !strings.Contains(msg, "приватный ключ") {
+		t.Errorf("сообщение: %s", msg)
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("файл профиля: %v %v", err, st)
+	}
+	if code, out, errs := e.run("warp", "export", "-mask", "quic"); code != 0 || !strings.Contains(out, "I1 = <b 0x") {
+		t.Fatalf("quic: %d %s %s", code, out, errs)
+	}
+	if code, _, errs := e.run("warp", "export", "-mask", "x"); code != 1 || !strings.Contains(errs, "400") {
+		t.Fatalf("неизвестная маска: %d %s", code, errs)
+	}
+}
+
+// brodctl warp awg: без аккаунта 400, set/clear меняют свои параметры, плохое значение и неверное использование отклоняются.
+func TestWarpAWGCommand(t *testing.T) {
+	e := setup(t)
+	if code, _, errs := e.run("warp", "awg", "set", "jc=4"); code != 1 || !strings.Contains(errs, "400") {
+		t.Fatalf("без аккаунта: %d %s", code, errs)
+	}
+	acc := filepath.Join(t.TempDir(), "acc.json")
+	if err := os.WriteFile(acc, []byte(`{"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peer_public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","addr_v4":"10.9.9.2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.must(t, "warp", "import", acc)
+	if msg := e.must(t, "warp", "awg", "set", "Jc=4", "h1=1-5", "i1=<b 0xaa><r 8>"); !strings.Contains(msg, "заданы (3)") || strings.Contains(msg, "0xaa") {
+		t.Fatalf("set: %q", msg)
+	}
+	if code, _, errs := e.run("warp", "awg", "set", "jc=999"); code != 1 || !strings.Contains(errs, "Jc") || !strings.Contains(errs, "400") {
+		t.Fatalf("плохое значение: %d %s", code, errs)
+	}
+	if msg := e.must(t, "warp", "awg", "clear"); !strings.Contains(msg, "встроенная маскировка") {
+		t.Fatalf("clear: %q", msg)
+	}
+	for _, bad := range [][]string{{"warp", "awg", "set"}, {"warp", "awg", "set", "jc"}, {"warp", "awg", "set", "=4"}, {"warp", "awg", "clear", "x"}, {"warp", "awg"}, {"warp", "awg", "show"}} {
+		if code, _, _ := e.run(bad...); code != 2 {
+			t.Errorf("%v: код %d, ожидался 2", bad, code)
+		}
+	}
+}
+
+// brodctl warp masque: без регистрации проба отказывает (400), неверное использование — код 2.
+func TestWarpMasqueCommands(t *testing.T) {
+	e := setup(t)
+	if code, _, errs := e.run("warp", "masque", "probe"); code != 1 || !strings.Contains(errs, "400") {
+		t.Fatalf("проба без регистрации: %d %s", code, errs)
+	}
+	if code, _, _ := e.run("warp", "masque"); code != 2 {
+		t.Fatalf("без подкоманды: код %d", code)
+	}
+	if code, _, errs := e.run("warp", "masque", "register", "-proxy", "ftp://h:1"); code != 1 || !strings.Contains(errs, "400") {
+		t.Fatalf("плохой прокси: %d %s", code, errs)
+	}
+}
+
+func TestFmtSettingsMap(t *testing.T) {
+	got := cli.FmtSettingsMap(map[string]string{"warp.masque_vhttp": "h2", "warp.masque_host": "", "warp.masque_sni": ""})
+	want := "warp.masque_host=умолчание, warp.masque_sni=умолчание, warp.masque_vhttp=h2"
+	if got != want || strings.Contains(got, "map[") {
+		t.Fatalf("%q", got)
+	}
+	if cli.FmtSettingsMap(nil) == "" {
+		t.Fatal("пустая карта")
 	}
 }

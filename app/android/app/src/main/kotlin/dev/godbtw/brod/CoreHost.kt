@@ -50,6 +50,8 @@ object CoreHost {
         Notifications.ensureChannels(app)
         // withVpn: ядро ещё не запущено и VPN всё равно включать (служба VPN уже работает) — одно создание ядра вместо двух
         val dir = File(app.filesDir, "brod").path
+        // ТВ-сборка: до старта ядра (оно может подняться без интерфейса: плитка, постоянный VPN), иначе первый конфиг уйдёт с телефонным ключом обновлений
+        Androidcore.setTVBuild(app.resources.getBoolean(R.bool.brod_tv))
         val sock = if (withVpn) Androidcore.startVPN(dir, p) else Androidcore.start(dir, p)
         if (!listenerSet) {
             listenerSet = true
@@ -65,6 +67,7 @@ object CoreHost {
                         BrodVpnService.stop(app)
                     }
                     BrodTileService.refresh(app)
+                    BrodWidget.refresh(app)
                 }
 
                 override fun onBrief(mode: String, proto: String, country: String) = BrodVpnService.setBrief(app, mode, proto, country)

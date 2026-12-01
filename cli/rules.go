@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 )
@@ -120,6 +121,10 @@ func (a *app) rules(args []string) error {
 			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s%s\n", i+1, yn(r["enabled"]), act, viaText(r), now, name, matchSummary(m))
 		}
 		return w.Flush()
+	case "test":
+		return a.rulesTest(args)
+	case "enable", "disable":
+		return a.rulesSwitch(sub == "enable", args)
 	case "export":
 		var d map[string]any
 		if err := a.call("GET", "/v1/route-rules", nil, &d); err != nil {
@@ -185,6 +190,114 @@ func (a *app) rules(args []string) error {
 		return w.Flush()
 	}
 	return errUsage
+}
+
+// rulesTest: какое правило и какой выход сработают для домена, IP или процесса (без соединения).
+func (a *app) rulesTest(args []string) error {
+	fs := flag.NewFlagSet("rules test", flag.ContinueOnError)
+	fs.SetOutput(a.env.Err)
+	port := fs.Int("port", 0, "порт назначения (или host:порт)")
+	network := fs.String("network", "", "tcp | udp")
+	process := fs.String("process", "", "имя процесса (или путь), чей трафик проверяем")
+	kind := fs.String("kind", "", "domain | ip | process (по умолчанию определяется по виду значения)")
+	pos := reorder(fs, args)
+	if len(pos) > 1 || (len(pos) == 0 && *process == "") {
+		return errUsage
+	}
+	body := map[string]any{}
+	if len(pos) == 1 {
+		body["target"] = pos[0]
+	}
+	if *port != 0 {
+		body["port"] = *port
+	}
+	for k, v := range map[string]string{"network": *network, "process": *process, "kind": *kind} {
+		if v != "" {
+			body[k] = v
+		}
+	}
+	var d map[string]any
+	if err := a.call("POST", "/v1/route-rules/test", body, &d); err != nil {
+		return err
+	}
+	if a.show(d) {
+		return nil
+	}
+	out := a.env.Out
+	what := map[string]string{"user": "правило пользователя", "builtin": "встроенное правило или список", "final": "ничего не подошло, итог режима"}[str(d, "layer")]
+	fmt.Fprintf(out, "Запрос: %s %s\n", str(d, "kind"), strings.TrimSpace(str(d, "host")+" "+str(d, "process")))
+	fmt.Fprintf(out, "Сработало: %s", what)
+	if n := str(d, "rule_no"); n != "" && n != "0" {
+		fmt.Fprintf(out, " №%s", n)
+		if t := str(d, "rule_title"); t != "" {
+			fmt.Fprintf(out, " «%s»", t)
+		}
+	}
+	fmt.Fprintln(out)
+	if t := str(d, "rule_text"); t != "" {
+		fmt.Fprintf(out, "Условия (движок): %s\n", t)
+	}
+	fmt.Fprintf(out, "Действие: %s\nВыход: %s\n", str(d, "action"), str(d, "exit_label"))
+	if deps := asList(d["depends"]); len(deps) > 0 {
+		fmt.Fprintln(out, "Правила, которые могли бы сработать раньше, но их условия по запросу не проверить:")
+		for _, e := range deps {
+			var needs []string
+			for _, n := range asAnyList(e["needs"]) {
+				needs = append(needs, fmt.Sprint(n))
+			}
+			fmt.Fprintf(out, "  №%s %s — нужно: %s\n", str(e, "no"), str(e, "title"), strings.Join(needs, ", "))
+		}
+	}
+	if n := str(d, "note"); n != "" {
+		fmt.Fprintln(out, n)
+	}
+	if str(d, "engine") == "temp" {
+		fmt.Fprintln(out, "(VPN выключен: проверка по сохранённым правилам, как их соберёт движок при включении)")
+	}
+	a.printed = true
+	return nil
+}
+
+func asAnyList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+// rulesSwitch включает или выключает правила (№ в списке, id или точное название) без удаления; VPN перезапускается.
+func (a *app) rulesSwitch(on bool, refs []string) error {
+	if len(refs) == 0 {
+		return errUsage
+	}
+	var d map[string]any
+	if err := a.call("GET", "/v1/route-rules", nil, &d); err != nil {
+		return err
+	}
+	rs := asAnyList(d["rules"])
+	for _, ref := range refs {
+		idx := -1
+		if n, err := strconv.Atoi(ref); err == nil && n >= 1 && n <= len(rs) {
+			idx = n - 1
+		} else {
+			for i, e := range rs {
+				r, _ := e.(map[string]any)
+				if str(r, "id") == ref || (str(r, "title") != "" && strings.EqualFold(str(r, "title"), ref)) {
+					if idx >= 0 {
+						return fmt.Errorf("правило %q неоднозначно", ref)
+					}
+					idx = i
+				}
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("правило %q не найдено (номер из «rules», id или название)", ref)
+		}
+		rs[idx].(map[string]any)["enabled"] = on
+	}
+	var out map[string]any
+	if err := a.call("PUT", "/v1/route-rules", map[string]any{"rules": rs}, &out); err != nil {
+		return err
+	}
+	return a.applied(out, len(rs))
 }
 
 func asList(v any) []map[string]any {
@@ -295,12 +408,69 @@ func (a *app) profiles(args []string) error {
 		if a.show(d["profiles"]) {
 			return nil
 		}
+		bound := map[string][]string{} // профиль → источники с привязкой
+		if m, ok := d["bindings"].(map[string]any); ok {
+			for src, id := range m {
+				if s, ok := id.(string); ok {
+					bound[s] = append(bound[s], src)
+				}
+			}
+		}
 		w := a.tw()
-		fmt.Fprintln(w, "ID\tНАЗВАНИЕ\tПРАВИЛ\tАКТИВНЫЙ")
+		fmt.Fprintln(w, "ID\tНАЗВАНИЕ\tПРАВИЛ\tАКТИВНЫЙ\tИСТОЧНИКИ")
 		for _, p := range asList(d["profiles"]) {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", str(p, "id"), str(p, "name"), str(p, "rules"), yn(p["active"]))
+			srcs := bound[str(p, "id")]
+			sort.Strings(srcs)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", str(p, "id"), str(p, "name"), str(p, "rules"), yn(p["active"]), strings.Join(srcs, ", "))
 		}
 		return w.Flush()
+	case "offers":
+		var d map[string]any
+		if err := a.call("GET", "/v1/route-offers", nil, &d); err != nil {
+			return err
+		}
+		if a.show(d["offers"]) {
+			return nil
+		}
+		offers := asList(d["offers"])
+		if len(offers) == 0 {
+			fmt.Fprintln(a.env.Out, "предложений от подписок нет")
+			return nil
+		}
+		for _, o := range offers {
+			fmt.Fprintf(a.env.Out, "%s: профиль «%s», правил: %d\n", str(o, "source"), str(o, "name"), len(asList(o["rules"])))
+			for _, r := range asList(o["rules"]) {
+				fmt.Fprintf(a.env.Out, "  %s  %s\n", str(r, "action"), str(r, "title"))
+			}
+			for _, n := range asList(o["notes"]) {
+				fmt.Fprintf(a.env.Out, "  не перенесено: %v\n", n)
+			}
+		}
+		fmt.Fprintln(a.env.Out, "принять: `brodctl profiles accept ИСТОЧНИК [--bind]`, отклонить: `brodctl profiles dismiss ИСТОЧНИК`")
+		return nil
+	case "accept":
+		fs := flag.NewFlagSet("profiles accept", flag.ContinueOnError)
+		fs.SetOutput(a.env.Err)
+		name := fs.String("name", "", "название профиля (по умолчанию из предложения)")
+		bind := fs.Bool("bind", false, "привязать профиль к источнику")
+		pos := reorder(fs, args)
+		if len(pos) != 1 {
+			return errUsage
+		}
+		var out map[string]any
+		if err := a.call("POST", "/v1/route-offers/"+url.PathEscape(pos[0])+"/accept", map[string]any{"name": *name, "bind": *bind}, &out); err != nil {
+			return err
+		}
+		if a.show(out) {
+			return nil
+		}
+		fmt.Fprintf(a.env.Out, "профиль «%s» добавлен (правил: %s), не активирован: `brodctl profiles use` включит его\n", str(out, "name"), str(out, "rules"))
+		return nil
+	case "dismiss":
+		if len(args) != 1 {
+			return errUsage
+		}
+		return a.ok("POST", "/v1/route-offers/"+url.PathEscape(args[0])+"/dismiss", nil)
 	case "new":
 		fs := flag.NewFlagSet("profiles new", flag.ContinueOnError)
 		fs.SetOutput(a.env.Err)
@@ -379,7 +549,7 @@ func (a *app) profiles(args []string) error {
 			return errUsage
 		}
 		text := pos[0]
-		if !strings.HasPrefix(text, "brod://") { // не ссылка: файл или «-» (ссылка или JSON)
+		if !strings.HasPrefix(text, "brod://") && !strings.HasPrefix(strings.ToLower(text), "happ://") { // не ссылка: файл или «-» (ссылка или JSON)
 			raw, err := readArg(text)
 			if err != nil {
 				return err

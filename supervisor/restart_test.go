@@ -79,3 +79,28 @@ func TestRestartFailureFallsBackToNoVPN(t *testing.T) {
 		t.Fatalf("ядро не отвечает: %v", err)
 	}
 }
+
+// Ядру передаётся обработчик «подписка сменила параметры выбранного узла»: он пересоздаёт ядро.
+func TestNodeChangedHookRestartsCore(t *testing.T) {
+	r := &rig{dir: t.TempDir()}
+	cfg := r.cfg()
+	var hook func()
+	real := cfg.NewCore
+	cfg.NewCore = func(c core.Config) (*core.Core, error) {
+		hook = c.OnNodeChanged
+		return real(c)
+	}
+	s, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if hook == nil {
+		t.Fatal("OnNodeChanged не передан ядру")
+	}
+	first := s.Core()
+	hook()
+	if s.Core() == first {
+		t.Fatal("ядро не пересоздано")
+	}
+}

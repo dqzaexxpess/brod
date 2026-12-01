@@ -213,3 +213,28 @@ func TestWFPNotFoundIgnoresHighBits(t *testing.T) {
 		t.Error("wfpFailed: успех и ошибка различаются по младшим 32 битам")
 	}
 }
+
+// Windows: движок разрешается по пути исполняемого файла без условий порта и протокола, значит UDP/443 (MASQUE h3), TCP/443 (h2) и
+// UDP/2408 (WireGuard) к эндпоинтам WARP проходят одинаково; блокирующих правил по портам, кроме DNS (53, 853), нет.
+func TestWFPEngineRuleCoversMasqueAndWireGuard(t *testing.T) {
+	rs := wfpRulesT(t, WFPConfig{AppPath: `C:\Program Files\Brod\brodd.exe`, TunLUID: 1, AllowLAN: true})
+	engine := 0
+	for _, r := range rs {
+		if r.Name == "engine" {
+			engine++
+			if !r.Permit || len(r.Conds) != 1 || r.Conds[0].Kind != CondAppID {
+				t.Errorf("правило движка ограничено: %+v", r)
+			}
+		}
+		if !r.Permit {
+			for _, c := range r.Conds {
+				if c.Kind == CondRemotePort && c.Num != 53 && c.Num != 853 {
+					t.Errorf("блок по порту %d в правиле %s закрыл бы эндпоинты WARP", c.Num, r.Name)
+				}
+			}
+		}
+	}
+	if engine != 4 {
+		t.Fatalf("правил движка %d, ждали по одному на слой ALE (4)", engine)
+	}
+}

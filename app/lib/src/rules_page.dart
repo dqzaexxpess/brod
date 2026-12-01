@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'tv_mode.dart';
 import 'qr_dialog.dart';
 import 'package:flutter/services.dart';
 
@@ -8,9 +9,11 @@ import 'android_bridge.dart';
 import 'api.dart';
 import 'candidates_page.dart' show ruPlural;
 import 'country.dart';
+import 'desync.dart';
 import 'extras.dart';
 import 'model.dart';
 import 'simple_rules.dart';
+import 'widgets.dart';
 
 const _actionNames = {'proxy': 'Через VPN', 'direct': 'Напрямую', 'block': 'Блокировать'};
 const _fallbackNames = {'': 'Блокировать', 'proxy': 'Через выход', 'direct': 'Напрямую'};
@@ -58,6 +61,39 @@ class RulesPage extends StatefulWidget {
 }
 
 class _RulesPageState extends State<RulesPage> {
+  final _testCtl = TextEditingController();
+  RuleTestDto? _test;
+  String _testError = '';
+  bool _testBusy = false;
+
+  @override
+  void dispose() {
+    _testCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runTest() async {
+    final q = _testCtl.text.trim();
+    if (q.isEmpty || _testBusy) return;
+    setState(() {
+      _testBusy = true;
+      _testError = '';
+    });
+    try {
+      final r = await widget.model.api.testRouteRule(q);
+      if (mounted) setState(() => _test = r);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _test = null;
+          _testError = e is ApiException ? e.message : '$e';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _testBusy = false);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -68,13 +104,40 @@ class _RulesPageState extends State<RulesPage> {
     final m = widget.model;
     final r = await showDialog<RouteRuleDto>(
       context: context,
-      builder: (_) => RuleDialog(initial: index == null ? RouteRuleDto() : m.rules[index].copy(), sets: m.ruleSets, setTitles: {for (final u in m.userSets) u.id: u.label}, countries: m.routeCountries, nodes: m.nodes),
+      builder: (_) => RuleDialog(initial: index == null ? RouteRuleDto() : m.rules[index].copy(), number: index == null ? null : index + 1, sets: m.ruleSets, setTitles: {for (final u in m.userSets) u.id: u.label}, countries: m.routeCountries, nodes: m.nodes, onPickDesync: m.desyncPick),
     );
     if (r == null) return;
     if (index == null) {
       m.addRule(r);
     } else {
       m.replaceRule(index, r);
+    }
+  }
+
+  /// Уход со страницы при неприменённых правках: применить, отбросить (вернуть правила с демона) или остаться.
+  Future<void> _confirmLeave() async {
+    final m = widget.model;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Есть неприменённые правки'),
+        content: const Text('Правила изменены, но не применены. «Применить» перезапускает VPN.'),
+        actions: [
+          TextButton(key: const Key('rules-leave-stay'), onPressed: () => Navigator.pop(ctx, 'stay'), child: const Text('Остаться')),
+          TextButton(key: const Key('rules-leave-discard'), onPressed: () => Navigator.pop(ctx, 'discard'), child: const Text('Отбросить')),
+          FilledButton(key: const Key('rules-leave-apply'), onPressed: () => Navigator.pop(ctx, 'apply'), child: const Text('Применить')),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    switch (choice) {
+      case 'apply':
+        await m.saveRules();
+        // при ошибке правки остаются (rulesDirty), страницу не закрываем: иначе ошибку не увидеть
+        if (mounted && !m.rulesDirty) Navigator.of(context).pop();
+      case 'discard':
+        await m.loadRules();
+        if (mounted) Navigator.of(context).pop();
     }
   }
 
@@ -222,7 +285,7 @@ class _RulesPageState extends State<RulesPage> {
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                 SegmentedButton<String>(
                   showSelectedIcon: false,
-                  segments: [for (final e in _actionNames.entries) ButtonSegment(value: e.key, label: Text(e.value))],
+                  segments: [for (final e in _actionNames.entries) ButtonSegment(value: e.key, label: _segLabel(e.value))],
                   selected: {action},
                   onSelectionChanged: (s) => setS(() => action = s.first),
                 ),
@@ -285,13 +348,48 @@ class _RulesPageState extends State<RulesPage> {
               trailing: m.rules.any((r) => r.title.startsWith(p.title)) ? const Icon(Icons.check, color: Colors.green) : const Icon(Icons.add),
               onTap: m.rules.any((r) => r.title.startsWith(p.title))
                   ? null
-                  : () {
-                      p.rules().forEach(m.addRule);
+                  : () async {
+                      final rs = p.choose != null ? await p.choose!(ctx) : p.rules();
+                      if (rs == null || !ctx.mounted) return; // отмена выбора способа: шаблон не добавляется, шторка остаётся
+                      p.first ? m.addRulesFirst(rs) : rs.forEach(m.addRule);
                       Navigator.pop(ctx);
                     },
             ),
         ])),
       ),
+    );
+  }
+
+  /// Поле «Проверить»: домен, IP или имя процесса → какое правило и какой выход сработают (без соединения).
+  Widget _tester(BuildContext context, ColorScheme cs) {
+    final t = _test;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        TextField(
+          key: const Key('rule-test-field'),
+          controller: _testCtl,
+          onTapOutside: dropFocus,
+          textInputAction: TextInputAction.search,
+          onSubmitted: (_) => _runTest(),
+          decoration: InputDecoration(
+            isDense: true,
+            border: const OutlineInputBorder(),
+            labelText: 'Проверить: домен, IP или процесс',
+            hintText: 'example.com, 1.2.3.4:443 или discord.exe',
+            suffixIcon: _testBusy
+                ? const Padding(padding: EdgeInsets.all(12), child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)))
+                : IconButton(key: const Key('rule-test-run'), tooltip: 'Проверить', icon: const Icon(Icons.search), onPressed: _runTest),
+          ),
+        ),
+        if (widget.model.rulesDirty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text('Есть неприменённые правки: проверка идёт по применённым правилам.', style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+          ),
+        if (_testError.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_testError, style: TextStyle(color: cs.error))),
+        if (t != null) RuleTestCard(result: t),
+      ]),
     );
   }
 
@@ -302,7 +400,12 @@ class _RulesPageState extends State<RulesPage> {
       listenable: m,
       builder: (context, _) {
         final cs = Theme.of(context).colorScheme;
-        return Scaffold(
+        return PopScope(
+          canPop: !m.rulesDirty,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _confirmLeave();
+          },
+          child: Scaffold(
           appBar: AppBar(
             title: m.profiles.isEmpty
                 ? const Text('Правила маршрутизации')
@@ -339,12 +442,13 @@ class _RulesPageState extends State<RulesPage> {
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
               ),
             ),
+            _tester(context, cs),
             Expanded(
               child: m.rules.isEmpty && !m.rulesLoading
                   ? const Center(child: Text('Правил нет'))
                   : ReorderableListView.builder(
                       padding: const EdgeInsets.only(bottom: 88),
-                      buildDefaultDragHandles: true,
+                      buildDefaultDragHandles: !TvMode.enabled,
                       itemCount: m.rules.length,
                       onReorderItem: (o, n) => m.moveRule(o, n > o ? n + 1 : n),
                       itemBuilder: (context, i) {
@@ -361,30 +465,94 @@ class _RulesPageState extends State<RulesPage> {
                           ]),
                           onTap: () => _edit(i),
                           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                            // на ТВ перетаскивание недоступно: порядок правил меняется кнопками «выше» и «ниже»
+                            if (TvMode.enabled) ...[
+                              IconButton(tooltip: 'Выше', icon: const Icon(Icons.arrow_upward), onPressed: i == 0 ? null : () => m.moveRule(i, i - 1)),
+                              IconButton(tooltip: 'Ниже', icon: const Icon(Icons.arrow_downward), onPressed: i == m.rules.length - 1 ? null : () => m.moveRule(i, i + 2)),
+                            ],
                             Switch(value: r.enabled, onChanged: (v) => m.replaceRule(i, r.copy()..enabled = v)),
                             IconButton(tooltip: 'Удалить', icon: const Icon(Icons.delete_outline), onPressed: () => m.removeRule(i)),
-                            const SizedBox(width: 28), // место под ручку перетаскивания
+                            SizedBox(width: TvMode.enabled ? 0 : 28), // место под ручку перетаскивания
                           ]),
                         );
                       },
                     ),
             ),
           ]),
+          ),
         );
       },
     );
   }
 }
 
+const _needNames = {
+  'port': 'порт',
+  'network': 'сеть (tcp/udp)',
+  'process': 'процесс',
+  'source': 'адрес источника',
+  'protocol': 'протокол (sniff)',
+  'wifi': 'сеть Wi-Fi',
+  'address': 'IP-адрес назначения',
+  'name': 'имя (SNI)',
+};
+
+/// Сводка ответа проверки: заголовок («какое правило»), действие и выход, правила, которые определить нельзя.
+String ruleTestHeadline(RuleTestDto t) => switch (t.layer) {
+      'user' => 'Сработает правило №${t.ruleNo}${t.ruleTitle.isEmpty ? '' : ' «${t.ruleTitle}»'}',
+      'builtin' => 'Сработает встроенное правило или список',
+      _ => 'Ни одно правило не подошло: действует режим',
+    };
+
+class RuleTestCard extends StatelessWidget {
+  const RuleTestCard({super.key, required this.result});
+
+  final RuleTestDto result;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final t = result;
+    final color = switch (t.action) { 'direct' => Colors.green, 'block' => cs.error, _ => cs.primary };
+    final small = Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
+    return Card(
+      key: const Key('rule-test-result'),
+      margin: const EdgeInsets.only(top: 8),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(ruleTestHeadline(t), style: const TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          Row(children: [
+            Text(_actionNames[t.action] ?? t.action, style: TextStyle(color: color, fontWeight: FontWeight.w600)),
+            Flexible(child: Text(' → ${t.exitLabel}', overflow: TextOverflow.ellipsis)),
+          ]),
+          if (t.ruleText.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text('Условия: ${t.ruleText}', style: small)),
+          if (t.depends.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text('Могут сработать раньше, но их условия по запросу не проверить:', style: small),
+            for (final d in t.depends)
+              Text('№${d.no}${d.title.isEmpty ? '' : ' «${d.title}»'} — нужно: ${d.needs.map((e) => _needNames[e] ?? e).join(', ')}', style: small),
+          ],
+          if (t.note.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(t.note, style: small)),
+          if (t.engine == 'temp') Padding(padding: const EdgeInsets.only(top: 6), child: Text('VPN выключен: проверка по сохранённым правилам.', style: small)),
+        ]),
+      ),
+    );
+  }
+}
+
 /// Диалог правила: название, действие и условия.
 class RuleDialog extends StatefulWidget {
-  const RuleDialog({super.key, required this.initial, required this.sets, this.setTitles = const {}, this.countries = const [], this.nodes = const []});
+  const RuleDialog({super.key, required this.initial, this.number, required this.sets, this.setTitles = const {}, this.countries = const [], this.nodes = const [], this.onPickDesync});
 
   final RouteRuleDto initial;
+  final int? number; // номер правила в списке при правке (с 1); null — правило создаётся
   final List<String> sets;
   final Map<String, String> setTitles; // названия своих списков по id
   final List<CountryDto> countries; // страны с проверенными узлами
   final List<NodeDto> nodes; // узлы для выбора конкретного
+  final Future<DesyncPickDto> Function(List<String> domains)? onPickDesync; // автоподбор desync под сеть; null — кнопки нет
 
   @override
   State<RuleDialog> createState() => _RuleDialogState();
@@ -416,6 +584,7 @@ class _RuleDialogState extends State<RuleDialog> {
   late bool tlsFragment = r.tlsFragment;
   late bool tlsRecordFragment = r.tlsRecordFragment;
   late final TextEditingController tlsSpoof = TextEditingController(text: r.tlsSpoof);
+  late final DesyncSpec desync = DesyncSpec.fromJson(r.desync);
   late final Set<String> sets = {...r.match.ruleSet};
   late final RouteViaDto via = r.via == null ? RouteViaDto() : RouteViaDto(kind: r.via!.kind, node: r.via!.node, country: r.via!.country, fallback: r.via!.fallback);
   String? error;
@@ -438,11 +607,11 @@ class _RuleDialogState extends State<RuleDialog> {
       const SizedBox(height: 6),
       SegmentedButton<String>(
         showSelectedIcon: false,
-        segments: const [
-          ButtonSegment(value: '', label: Text('Авто')),
-          ButtonSegment(value: 'country', label: Text('Страна')),
-          ButtonSegment(value: 'node', label: Text('Узел')),
-          ButtonSegment(value: 'warp', label: Text('WARP')),
+        segments: [
+          ButtonSegment(value: '', label: _segLabel('Авто')),
+          ButtonSegment(value: 'country', label: _segLabel('Страна')),
+          ButtonSegment(value: 'node', label: _segLabel('Узел')),
+          ButtonSegment(value: 'warp', label: _segLabel('WARP')),
         ],
         selected: {via.kind},
         onSelectionChanged: (s) => setState(() => via.kind = s.first),
@@ -492,6 +661,20 @@ class _RuleDialogState extends State<RuleDialog> {
       ],
     ];
   }
+
+  /// desync включается: дробление TLS и подмена SNI с ним несовместимы, снимаем их и говорим об этом.
+  String? _takeOverFromTls() {
+    if (!(tlsFragment || tlsRecordFragment || tlsSpoof.text.trim().isNotEmpty)) return null;
+    setState(() {
+      tlsFragment = false;
+      tlsRecordFragment = false;
+      tlsSpoof.clear();
+    });
+    return 'Дробление TLS и подмена SNI выключены: с desync они несовместимы.';
+  }
+
+  /// Тестовые домены подбора: до трёх своих сайтов правила (иначе демон возьмёт тестовые по умолчанию).
+  List<String> _probeDomains() => [..._lines(domain.text), ..._lines(suffix.text)].where((d) => RegExp(r'^([a-z0-9-]+\.)+[a-z]{2,}$', caseSensitive: false).hasMatch(d)).take(3).toList();
 
   void _save() {
     final p = <int>[];
@@ -544,6 +727,15 @@ class _RuleDialogState extends State<RuleDialog> {
       setState(() => error = 'Задайте хотя бы одно условие');
       return;
     }
+    final dsErr = r.action == 'direct' ? desync.validate() : null;
+    if (dsErr != null) {
+      setState(() => error = dsErr);
+      return;
+    }
+    if (r.action == 'direct' && desync.profile != 'off' && (tlsFragment || tlsRecordFragment || tlsSpoof.text.trim().isNotEmpty)) {
+      setState(() => error = 'Выберите одно: desync или дробление TLS и подмена SNI (раздел выше)');
+      return;
+    }
     RouteViaDto? v;
     if (r.action == 'proxy' && via.kind.isNotEmpty) {
       if (via.kind == 'country' && via.country.isEmpty) {
@@ -556,22 +748,24 @@ class _RuleDialogState extends State<RuleDialog> {
       }
       v = via;
     }
-    Navigator.pop(context, RouteRuleDto(id: r.id, title: title.text.trim(), enabled: r.enabled, action: r.action, match: m, via: v, blockMethod: r.action == 'block' ? blockMethod : '', tlsFragment: r.action != 'block' && tlsFragment, tlsRecordFragment: r.action != 'block' && tlsRecordFragment, tlsSpoof: r.action != 'block' ? tlsSpoof.text.trim() : '', tlsSpoofMethod: r.action != 'block' && tlsSpoof.text.trim().isNotEmpty ? r.tlsSpoofMethod : ''));
+    Navigator.pop(context, RouteRuleDto(id: r.id, title: title.text.trim(), enabled: r.enabled, action: r.action, match: m, via: v, blockMethod: r.action == 'block' ? blockMethod : '', tlsFragment: r.action != 'block' && tlsFragment, tlsRecordFragment: r.action != 'block' && tlsRecordFragment, tlsSpoof: r.action != 'block' ? tlsSpoof.text.trim() : '', tlsSpoofMethod: r.action != 'block' && tlsSpoof.text.trim().isNotEmpty ? r.tlsSpoofMethod : '', desync: r.action == 'direct' ? desync.toJson(hadBefore: r.desync != null) : null));
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: Text(r.id.isEmpty ? 'Новое правило' : 'Правило'),
+      title: Text(widget.number != null ? 'Правило ${widget.number}' : (r.id.isEmpty ? 'Новое правило' : 'Правило')),
       content: SizedBox(
         width: 460,
         child: SingleChildScrollView(
+          // верхний отступ: плавающая подпись первого поля выступает над рамкой, и прокрутка обрезала её верхушку («Название (необязательно)»)
+          padding: const EdgeInsets.only(top: 8),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
             TextField(controller: title, decoration: const InputDecoration(labelText: 'Название (необязательно)', border: OutlineInputBorder(), isDense: true)),
             const SizedBox(height: 12),
             SegmentedButton<String>(
               showSelectedIcon: false,
-              segments: [for (final e in _actionNames.entries) ButtonSegment(value: e.key, label: Text(e.value))],
+              segments: [for (final e in _actionNames.entries) ButtonSegment(value: e.key, label: _segLabel(e.value))],
               selected: {r.action},
               onSelectionChanged: (s) => setState(() => r.action = s.first),
             ),
@@ -611,6 +805,16 @@ class _RuleDialogState extends State<RuleDialog> {
                       ),
                     ),
                 ],
+              ),
+            ],
+            if (r.action == 'direct') ...[
+              ExpansionTile(
+                key: const Key('desync-tile'),
+                tilePadding: EdgeInsets.zero,
+                title: const Text('Обход DPI (desync)'),
+                initiallyExpanded: desync.profile != 'off',
+                expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                children: [DesyncSection(spec: desync, onPick: widget.onPickDesync, onChanged: () => setState(() => error = null), onTakeOver: _takeOverFromTls, domains: _probeDomains)],
               ),
             ],
             if (r.action == 'block') ...[
@@ -734,7 +938,7 @@ class _NodePickerState extends State<_NodePicker> {
         width: 460,
         height: 420,
         child: Column(children: [
-          TextField(onChanged: (v) => setState(() => q = v), decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Поиск по названию, адресу, стране', border: OutlineInputBorder(), isDense: true)),
+          TextField(onTapOutside: dropFocus, onChanged: (v) => setState(() => q = v), decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Поиск по названию, адресу, стране', border: OutlineInputBorder(), isDense: true)),
           const SizedBox(height: 8),
           Expanded(
             child: list.isEmpty
@@ -801,3 +1005,6 @@ class _LocationNoteState extends State<_LocationNote> {
     );
   }
 }
+
+/// Подпись сегмента в узком диалоге: в одну строку, при нехватке места мельче (раньше «Напрямую», «Блокировать», «Страна» рвались посреди слова).
+Widget _segLabel(String text) => FittedBox(fit: BoxFit.scaleDown, child: Text(text, maxLines: 1, softWrap: false));

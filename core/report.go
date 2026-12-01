@@ -105,6 +105,13 @@ type ReportWarp struct {
 	ProbeMs    int64  `json:"probe_ms"`
 }
 
+// ReportNet — что известно о локальной сети (без адресов).
+type ReportNet struct {
+	Adapters int    `json:"adapters"` // действующих физических адаптеров (без loopback и собственного TUN)
+	Gateway  string `json:"gateway"`  // none | alive | silent | "" (не проверялось)
+	Reach    string `json:"reach"`    // ok | none | uplink | partial | "" — «сети нет совсем» или «выборочная блокировка»
+}
+
 type Report struct {
 	Generated time.Time         `json:"generated"`
 	Version   string            `json:"version"`
@@ -122,9 +129,16 @@ type Report struct {
 	DNS      []ReportDNS    `json:"dns"`
 	Conn     []ReportConn   `json:"conn"`
 	Samples  []ReportSample `json:"samples"`
-	Findings []string       `json:"findings"`
-	Partial  []string       `json:"partial,omitempty"` // этапы, не уложившиеся в потолок или упавшие
+	Net      ReportNet      `json:"net"`
+	OtherVPN []string       `json:"other_vpn,omitempty"` // найденные чужие VPN-процессы и адаптеры (только названия)
+	// OtherVPNPassive — все найденные чужие адаптеры не держат лучший маршрут по умолчанию и трафик не перехватывают (Radmin VPN и т. п.).
+	OtherVPNPassive bool `json:"other_vpn_passive,omitempty"`
+	// OtherVPNActive — из найденных только те, что перехватывают трафик (для вывода-предупреждения: пассивный Radmin рядом с Throne в него не входит).
+	OtherVPNActive []string `json:"other_vpn_active,omitempty"`
+	Findings       []string `json:"findings"`
+	Partial        []string `json:"partial,omitempty"` // этапы, не уложившиеся в потолок или упавшие
 
+	ads    []netAdapter      // адаптеры на момент отчёта (наружу не выходят)
 	mask   map[string]string // настоящие имена узлов → метки; наружу не выходит
 	maskMu sync.Mutex
 }
@@ -220,7 +234,7 @@ func (c *Core) BuildReport(ctx context.Context, stage func(string)) (*Report, er
 	r := &Report{Generated: start.UTC(), Version: buildinfo.Version, OS: runtime.GOOS + "/" + runtime.GOARCH, Settings: map[string]string{}}
 	netID := c.cfg.NetID()
 	r.NetKind = netKind(netID)
-	for _, k := range []string{SetViaWarp, SetWarpAuto, SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, "update.check", "ota.sources"} {
+	for _, k := range []string{SetViaWarp, SetWarpAuto, SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, "update.check", "ota.sources", SetCheckAfterRefresh, SetCheckAdaptive} {
 		if v, ok, _ := c.st.Setting(k); ok {
 			r.Settings[k] = v
 		}
@@ -239,6 +253,15 @@ func (c *Core) BuildReport(ctx context.Context, stage func(string)) (*Report, er
 			r.Partial = append(r.Partial, "проба WARP: "+prober.Sanitize(err.Error()))
 		}
 	}
+
+	stage("сеть")
+	r.ads = adaptersBounded()
+	ownTun := c.cfg.TUN.withDefaults().Interface
+	r.Net.Adapters = len(physicalAdapters(r.ads, ownTun))
+	vpns := scanOtherVPN(processesBounded(), r.ads, ownTun)
+	r.OtherVPN = vpnTexts(vpns)
+	r.OtherVPNPassive = len(vpns) > 0 && !anyIntercepts(vpns)
+	r.OtherVPNActive = vpnTextsBy(vpns, true)
 
 	stage("узлы и проверки")
 	c.reportNodes(r, netID)
@@ -525,6 +548,10 @@ func (c *Core) reportDNS(ctx context.Context, r *Report) {
 	if SystemDNS != nil {
 		sys = SystemDNS()
 	}
+	if sys == "" { // Windows: нет resolv.conf, DNS берём из настроек действующих адаптеров
+		t := c.cfg.TUN.withDefaults()
+		sys = pickSystemDNS(r.ads, t.Interface, t.Address)
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 12)
@@ -650,6 +677,8 @@ func (c *Core) reportConn(ctx context.Context, r *Report) {
 			add(x)
 		}()
 	}
+	// шлюз (роутер) отличает «сети нет совсем» от «наружу не выходит»; считается вместе с остальными пробами связи
+	r.Net.Gateway = probeGateways(ctx, gatewaysOf(r.ads, c.cfg.TUN.withDefaults().Interface))
 	wg.Wait()
 	sort.SliceStable(r.Conn, func(i, j int) bool { return r.Conn[i].Test < r.Conn[j].Test })
 }
@@ -657,7 +686,7 @@ func (c *Core) reportConn(ctx context.Context, r *Report) {
 // ---- выборочные пробы узлов ----
 
 func (c *Core) reportSamples(ctx context.Context, r *Report) {
-	nodes, err := c.st.SampleNodes(3, 6)
+	nodes, err := c.st.SampleNodes(3, 6, !hostIPv6())
 	if err != nil {
 		r.Partial = append(r.Partial, "выборка узлов: "+err.Error())
 		return
@@ -740,6 +769,19 @@ func ratio(ok, total int) float64 {
 // reportFindings: короткие выводы по правилам. Это подсказки для разбора, а не вердикт: исходные данные идут рядом.
 func reportFindings(r *Report) []string {
 	var out []string
+	// под чужим VPN выводы о DNS и UDP — возможный артефакт: он мог перехватить DNS (fake-ip отдаёт частные адреса) или UDP
+	vpnArtifact := len(r.OtherVPN) > 0 && !r.OtherVPNPassive
+	if r.OtherVPNPassive {
+		out = append(out, otherVPNPassiveNote(r.OtherVPN))
+	} else {
+		active := r.OtherVPNActive
+		if len(active) == 0 {
+			active = r.OtherVPN // отчёт собран прежней версией или перехватчик не выделен: как раньше, все найденные
+		}
+		if note := otherVPNNote(active); note != "" {
+			out = append(out, note)
+		}
+	}
 	count := func(resolver string, node bool) (ok, total int, bad int) {
 		for _, d := range r.DNS {
 			if d.Resolver != resolver || strings.HasPrefix(d.Name, "узел-") != node {
@@ -760,9 +802,17 @@ func reportFindings(r *Report) []string {
 	nodeOK, nodeTotal, _ := count("system", true)
 	switch {
 	case sysTotal > 0 && sysBad > 0:
-		out = append(out, "Системный DNS отдаёт подменённые адреса (частные, loopback или нулевые) на известные имена: DNS подменяется.")
+		if vpnArtifact {
+			out = append(out, "Системный DNS отдаёт частные, loopback или нулевые адреса на известные имена. Возможный артефакт чужого VPN (режим fake-ip отдаёт такие адреса), а не подмена в сети: выключите его и повторите.")
+		} else {
+			out = append(out, "Системный DNS отдаёт подменённые адреса (частные, loopback или нулевые) на известные имена: DNS подменяется.")
+		}
 	case sysTotal > 0 && ratio(sysOK, sysTotal) < 0.5 && ratio(dohOK, dohTotal) >= 0.5:
-		out = append(out, fmt.Sprintf("Системный DNS не отвечает нормально на известные имена (%d из %d), а DoH работает: DNS сети режется или ломается.", sysOK, sysTotal))
+		if vpnArtifact {
+			out = append(out, fmt.Sprintf("Системный DNS не отвечает нормально на известные имена (%d из %d), а DoH работает. Возможный артефакт чужого VPN (он мог перехватить DNS), а не блокировка в сети: выключите его и повторите.", sysOK, sysTotal))
+		} else {
+			out = append(out, fmt.Sprintf("Системный DNS не отвечает нормально на известные имена (%d из %d), а DoH работает: DNS сети режется или ломается.", sysOK, sysTotal))
+		}
 	}
 	if pOK, pTotal, _ := count("local-proxy", false); pTotal > 0 && ratio(pOK, pTotal) < 0.5 && ratio(dohOK, dohTotal) >= 0.5 {
 		out = append(out, fmt.Sprintf("Локальный DNS-прокси Brod не отвечает (%d из %d известных имён), хотя DoH работает: это ошибка программы, а не сети; имена узлов не резолвятся.", pOK, pTotal))
@@ -774,16 +824,31 @@ func reportFindings(r *Report) []string {
 		out = append(out, "Через WARP известные имена не открываются: цепочка через WARP не работает.")
 	}
 	tcpOK, tcpTotal := 0, 0
+	reachOKn, reachTotal := 0, 0
+	var reachFailed []string
 	for _, c := range r.Conn {
-		if strings.HasPrefix(c.Test, "tcp ") && !strings.Contains(c.Test, "ipv6") {
+		if strings.Contains(c.Test, "ipv6") { // IPv6 у многих сетей нет вовсе: не признак блокировки
+			continue
+		}
+		reachTotal++
+		if c.OK {
+			reachOKn++
+		} else {
+			reachFailed = append(reachFailed, c.Test)
+		}
+		if strings.HasPrefix(c.Test, "tcp ") {
 			tcpTotal++
 			if c.OK {
 				tcpOK++
 			}
 		}
 	}
-	if tcpTotal > 0 && tcpOK == 0 {
-		out = append(out, "Нет прямого TCP до публичных адресов (1.1.1.1, 8.8.8.8, 9.9.9.9 на 443): прямой интернет в этой сети ограничен или программе закрыт доступ к сети.")
+	if (tcpTotal > 0 && tcpOK == 0 && reachOKn == 0) || (reachTotal > 0 && reachOKn > 0 && reachOKn < reachTotal) {
+		class, text := classifyReach(r.Net.Gateway, reachOKn, reachTotal, reachFailed)
+		r.Net.Reach = class
+		out = append(out, text)
+	} else if reachTotal > 0 && reachOKn == reachTotal {
+		r.Net.Reach = reachOK
 	}
 	// пробы узлов через WARP: сколько прошло (канселированные не считаются)
 	warpSamples, warpSamplesOK := 0, 0
@@ -868,7 +933,11 @@ func reportFindings(r *Report) []string {
 	warpBad := r.Warp.Enabled && (!r.Warp.ProbeOK || r.Warp.Down) && warpSamplesOK == 0
 	wgBad := (directWG >= 2 && directWGOK == 0) || (wgChecked >= 20 && wgAlive == 0)
 	if tcpOK > 0 && warpBad && wgBad {
-		out = append(out, "Сеть, похоже, не пропускает UDP: TCP до публичных адресов работает, а WARP и прямой WireGuard (оба по UDP) нет. Живых узлов будет очень мало. Проверьте на другой сети, например на мобильном интернете.")
+		if vpnArtifact {
+			out = append(out, "TCP до публичных адресов работает, а WARP и прямой WireGuard (оба по UDP) нет. Возможный артефакт чужого VPN (он мог не пропускать UDP), а не свойство сети: выключите его и повторите; затем при необходимости проверьте на другой сети.")
+		} else {
+			out = append(out, "Сеть, похоже, не пропускает UDP: TCP до публичных адресов работает, а WARP и прямой WireGuard (оба по UDP) нет. Живых узлов будет очень мало. Проверьте на другой сети, например на мобильном интернете.")
+		}
 	}
 	checkedAll := 0
 	for _, n := range r.Nodes {
@@ -951,6 +1020,17 @@ func (r *Report) Text() string {
 		fmt.Fprintf(&b, "%-13s %-14s ok=%-5v %-9s %-8s %4d мс %s\n", d.Resolver, d.Name, d.OK, d.Rcode, d.Answer, d.Ms, d.Err)
 	}
 	b.WriteString("\n== Связь ==\n")
+	fmt.Fprintf(&b, "адаптеров: %d, шлюз: %s, доступность: %s\n", r.Net.Adapters, orDash(r.Net.Gateway), orDash(r.Net.Reach))
+	if len(r.OtherVPN) > 0 {
+		kind := "чужие VPN и адаптеры"
+		if r.OtherVPNPassive {
+			kind += " (не перехватывают трафик)"
+		}
+		b.WriteString(kind + ": " + strings.Join(r.OtherVPN, "; ") + "\n")
+		if len(r.OtherVPNActive) > 0 && len(r.OtherVPNActive) < len(r.OtherVPN) {
+			b.WriteString("из них перехватывают трафик: " + strings.Join(r.OtherVPNActive, "; ") + "\n")
+		}
+	}
 	for _, c := range r.Conn {
 		fmt.Fprintf(&b, "%-28s ok=%-5v %4d мс %s\n", c.Test, c.OK, c.Ms, c.Err)
 	}

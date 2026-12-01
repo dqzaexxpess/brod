@@ -116,3 +116,24 @@ func TestOffString(t *testing.T) {
 		}
 	}
 }
+
+func TestGeoFindingsBlockedModeNoComparison(t *testing.T) {
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	in := geoInput{CFCountry: "UA", VPNOn: true, Mode: ModeBlocked, Now: now, Local: time.UTC,
+		Sources: []GeoSource{gs("ipinfo", "SE", "Stockholm", "Europe/Stockholm", nil, nil), gs("ipwho.is", "UA", "Kyiv", "Europe/Kyiv", nil, nil)}}
+	in.Sources[0].Org = "Hosting AB"
+	fs := geoFindings(in)
+	if !hasFinding(fs, "info", "не сравниваются") {
+		t.Fatalf("нет пометки о несравнимости: %+v", fs)
+	}
+	for _, f := range fs {
+		if f.Level == "warn" || f.Title == "Владелец адреса" || f.Title == "Города расходятся" {
+			t.Fatalf("в режиме blocked с VPN базы сравнивать нельзя: %+v", f)
+		}
+	}
+	// VPN выключен: базы отвечают об одном и том же адресе, сравнение остаётся
+	in.VPNOn = false
+	if fs = geoFindings(in); !hasFinding(fs, "warn", "расходятся по стране") {
+		t.Fatalf("без VPN расхождение должно показываться: %+v", fs)
+	}
+}

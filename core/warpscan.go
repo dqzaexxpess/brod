@@ -49,15 +49,22 @@ var warpScanCandidates = buildWarpCandidates()
 
 func buildWarpCandidates() []WarpProfile {
 	hosts := []string{"162.159.192.1", "188.114.96.74", "188.114.97.9", "188.114.99.157", "8.34.146.9", "162.159.195.1"}
-	ports := []uint16{2408, 987, 878, 939, 1074, 500, 4500}
+	ports := []uint16{2408, 987, 878, 939, 1074, 500, 1701, 4500}
+	// маска dns (I1 = DNS-запрос) нужна провайдерам, которые режут и голый WG, и QUIC-маску; перебираются только адреса и порты, на которых
+	// она реально работала (162.159.192.1:4500 у пользователя за жёстким провайдером), чтобы подбор не вырос вдвое
+	dnsHosts := []string{"162.159.192.1", "188.114.96.74", "8.34.146.9"}
+	dnsPorts := []uint16{2408, 500, 1701, 4500}
 	var out []WarpProfile
-	for _, m := range []string{"quic", "none"} {
-		for _, p := range ports {
-			for _, h := range hosts {
+	add := func(m string, hs []string, ps []uint16) {
+		for _, p := range ps {
+			for _, h := range hs {
 				out = append(out, WarpProfile{Endpoint: h, Port: p, Mask: m})
 			}
 		}
 	}
+	add("quic", hosts, ports)
+	add("dns", dnsHosts, dnsPorts)
+	add("none", hosts, ports)
 	return out
 }
 
@@ -72,6 +79,15 @@ type WarpScanOptions struct {
 // profileOf — действующий профиль ядра (настройки поверх умолчаний).
 func (c *Core) profileOf() WarpProfile {
 	p := WarpProfile{Endpoint: c.cfg.WarpEndpoint, Port: c.cfg.WarpPort, Mask: c.cfg.WarpMask, MTU: c.cfg.WarpMTU}
+	if c.warpAcc.HasAWG() { // сервер из своего профиля, пока адрес и порт не заданы вручную или подбором
+		h, port := c.warpAcc.ConfEndpoint()
+		if p.Endpoint == "" {
+			p.Endpoint = h
+		}
+		if p.Port == 0 {
+			p.Port = port
+		}
+	}
 	if p.Endpoint == "" {
 		p.Endpoint = "engage.cloudflareclient.com"
 	}
@@ -104,14 +120,38 @@ func (c *Core) probeProfile(ctx context.Context, p WarpProfile) prober.Result {
 	defer pr.Close()
 	cctx, cancel := context.WithTimeout(ctx, c.cfg.HealthTimeout*3)
 	defer cancel()
-	return prober.L2(cctx, pr)
+	r := prober.L2(cctx, pr)
+	if !r.OK || (mask != "" && !c.warpAcc.HasAWG()) {
+		return r
+	}
+	// без маскировки (чистый WireGuard или свой профиль без пакетов-приманок) сеть пропускает первые секунды потока и режет его потом
+	// (телефон 2026-12-01, Крым: свой профиль Jc/Jmin/Jmax давал 42 рабочих из 48 в подборе, а живая проверка через 5–15 с после старта
+	// ядра уходила в таймаут). Короткая проба этого не видит, поэтому такой профиль признаётся рабочим, только если ответит ещё раз на
+	// том же туннеле, когда он «состарился»
+	select {
+	case <-ctx.Done():
+		return prober.Result{Class: prober.ClassCanceled}
+	case <-time.After(warpAgedWait):
+	}
+	aged, acancel := context.WithTimeout(ctx, c.cfg.HealthTimeout*3)
+	defer acancel()
+	if r2 := prober.L2(aged, pr); !r2.OK {
+		return r2
+	}
+	return r
 }
+
+// warpAgedWait — сколько ждать перед повторной пробой профиля без маскировки (см. probeProfile).
+var warpAgedWait = 10 * time.Second
 
 // WarpScan пробует кандидатов (текущий профиль первым) и возвращает результаты по порядку кандидатов. С Apply лучший рабочий профиль
 // запоминается для текущей сети и применяется.
 func (c *Core) WarpScan(ctx context.Context, opt WarpScanOptions) ([]WarpScanResult, error) {
 	if !c.warpOn || c.warpAcc == nil {
 		return nil, fmt.Errorf("%w: WARP не настроен (нет файла аккаунта)", ErrInvalid)
+	}
+	if c.warpMasque() {
+		return nil, errWarpMasqueOnly
 	}
 	c.wsMu.Lock()
 	if c.wsRunning {
@@ -123,6 +163,12 @@ func (c *Core) WarpScan(ctx context.Context, opt WarpScanOptions) ([]WarpScanRes
 	defer func() { c.wsMu.Lock(); c.wsRunning = false; c.wsMu.Unlock() }()
 
 	cands := append([]WarpProfile{c.profileOf()}, warpScanCandidates...)
+	if c.warpAcc.HasAWG() {
+		// свой профиль AmneziaWG заменяет маску: перебираются только адрес и порт, а три копии списка (quic, dns, none) дали бы одну и ту же пробу
+		for i := range cands {
+			cands[i].Mask = cands[0].Mask
+		}
+	}
 	seen := map[WarpProfile]bool{}
 	uniq := cands[:0:0]
 	for _, p := range cands {
@@ -356,9 +402,26 @@ func (c *Core) RememberedWarpProfile() (WarpProfile, bool) {
 	return rememberedWarpProfileIn(c.st, c.cfg.NetID())
 }
 
-// writeWarpProfile записывает профиль в настройки warp.* (ядро читает их при создании).
+// SetWarpProfileSource — откуда значения warp.endpoint/port/mask/mtu: «auto» — записал подбор или автоматика сети, пусто — задал пользователь.
+// Сами ключи те же, поэтому по ним источник не различить; без пометки окно показывало автопрофиль как введённый вручную.
+const SetWarpProfileSource = "warp.profile_source"
+
+// warpProfileKeys — настройки профиля; ввод пользователем любой из них делает профиль ручным.
+var warpProfileKeys = []string{SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU}
+
+func isWarpProfileKey(k string) bool {
+	for _, x := range warpProfileKeys {
+		if x == k {
+			return true
+		}
+	}
+	return false
+}
+
+// writeWarpProfile записывает профиль, выбранный автоматикой, в настройки warp.* (ядро читает их при создании) и помечает источник «auto».
 func writeWarpProfile(st *store.Store, p WarpProfile) {
 	set := func(k, v string) { _ = st.SetSetting(k, v) }
+	set(SetWarpProfileSource, "auto")
 	set(SetWarpEndpoint, p.Endpoint)
 	set(SetWarpPort, strconv.Itoa(int(p.Port)))
 	set(SetWarpMask, p.Mask)
@@ -406,7 +469,7 @@ func (c *Core) applyWarpProfile(p WarpProfile) {
 
 // ResetWarpProfile убирает ручные параметры WARP (возврат к умолчанию); запомненные профили сетей остаются.
 func (c *Core) ResetWarpProfile() {
-	for _, k := range []string{SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, SetWarpMaskHost, SetWarpBrowser} {
+	for _, k := range []string{SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, SetWarpMaskHost, SetWarpBrowser, SetWarpProfileSource} {
 		_ = c.st.SetSetting(k, "")
 	}
 	if c.cfg.OnWarpProfile != nil {
@@ -431,9 +494,37 @@ const warpAutoEvery = 6 * time.Hour
 // warpAutoTick — период опроса сети в warpAutoLoop (переменная для теста).
 var warpAutoTick = 20 * time.Second
 
+// warpNetRestartEvery — не чаще, чем раз в такой срок ядро пересоздаётся из-за смены сети при неизменном профиле. Время хранится в настройках
+// (ядро и цикл пересоздаются вместе), иначе дребезг Wi-Fi давал бы перезапуск за перезапуском.
+var warpNetRestartEvery = 3 * time.Minute
+
+const warpNetRestartKey = "warp.netrestart"
+
+// warpRestartForNet просит пересоздать ядро после смены сети: endpoint WARP в работающем ядре мог остаться привязанным к исчезнувшему
+// интерфейсу (выключили чужой VPN с tun-интерфейсом), а профиль сети при этом не изменился и applyWarpProfile ядро не трогает.
+// Не делает ничего во время подбора и чаще warpNetRestartEvery. Возвращает true, если пересоздание запрошено.
+func (c *Core) warpRestartForNet() bool {
+	c.wsMu.Lock()
+	busy := c.wsRunning
+	c.wsMu.Unlock()
+	if busy || c.cfg.OnWarpProfile == nil {
+		return false
+	}
+	if v, ok, _ := c.st.Setting(warpNetRestartKey); ok {
+		if sec, err := strconv.ParseInt(v, 10, 64); err == nil && time.Since(time.Unix(sec, 0)) < warpNetRestartEvery {
+			return false
+		}
+	}
+	_ = c.st.SetSetting(warpNetRestartKey, strconv.FormatInt(time.Now().Unix(), 10))
+	log.Printf("WARP: сеть сменилась, профиль прежний: ядро пересоздаётся (endpoint мог остаться на исчезнувшем интерфейсе)")
+	go c.cfg.OnWarpProfile()
+	return true
+}
+
 func (c *Core) warpAutoLoop(ctx context.Context) {
 	t := time.NewTicker(warpAutoTick)
 	defer t.Stop()
+	lastNet, pendingNet := c.cfg.NetID(), "" // сеть, под которую создано ядро; кандидат на смену ждёт второго такта (дребезг)
 	for {
 		select {
 		case <-ctx.Done():
@@ -447,10 +538,24 @@ func (c *Core) warpAutoLoop(ctx context.Context) {
 		if !warpNetUsable(raw) {
 			continue
 		}
+		netChanged := false
+		if raw != lastNet {
+			if raw != pendingNet {
+				pendingNet = raw // первый раз видим новую сеть: ждём, что она продержится до следующего такта
+			} else {
+				netChanged = warpNetUsable(lastNet) // начальное «нет сети»: ядро создавалось без сети, привязываться было не к чему
+				lastNet, pendingNet = raw, ""
+			}
+		} else {
+			pendingNet = ""
+		}
 		if p, ok := c.RememberedWarpProfile(); ok {
 			if p != c.profileOf() {
 				c.applyWarpProfile(p)
 				return // ядро будет пересоздано, новый цикл стартует вместе с ним
+			}
+			if netChanged && c.warpRestartForNet() {
+				return // профиль прежний, но endpoint ядра мог остаться на исчезнувшем интерфейсе
 			}
 			if !c.warpRememberedBad() {
 				continue
@@ -461,6 +566,9 @@ func (c *Core) warpAutoLoop(ctx context.Context) {
 			_ = c.st.SetSetting(warpNetKey(raw), "")
 			c.ResetWarpProfile()
 			return // ядро пересоздаётся
+		}
+		if netChanged && c.warpRestartForNet() {
+			return
 		}
 		if !c.warpChecked.Load() || c.warpLastOK.Load() {
 			continue // проверки WARP ещё не было либо он отвечает на действующем профиле: подбирать нечего
@@ -522,27 +630,52 @@ type WarpState struct {
 	Down       bool              `json:"down"`       // цепочка временно отключена: WARP не отвечает
 	Current    WarpProfile       `json:"current"`    // действующий профиль
 	Remembered *WarpProfile      `json:"remembered"` // профиль, запомненный для текущей сети
-	Manual     map[string]string `json:"manual"`     // заданные вручную параметры (пустые не показываются)
-	AddrV4     string            `json:"addr_v4,omitempty"`
+	Manual     map[string]string `json:"manual"`     // значения настроек warp.* (пустые не показываются); профиль из них может быть подобран автоматикой, см. AutoProfile
+	// AutoProfile — endpoint/port/mask/mtu в Manual записала автоматика (подбор, запомненный профиль сети), а не пользователь
+	AutoProfile bool   `json:"auto_profile"`
+	AddrV4      string `json:"addr_v4,omitempty"`
+	// OwnAWG — свои параметры AmneziaWG из загруженного профиля (ключи jc…i5 в нижнем регистре): если есть, заменяют маскировку, а warp.mask не действует
+	OwnAWG    map[string]string `json:"own_awg,omitempty"`
+	Transport string            `json:"transport"` // wireguard | masque: что стоит под тегом «warp»
+	HasMasque bool              `json:"has_masque"`
+	HasWG     bool              `json:"has_wireguard"` // в аккаунте есть данные WireGuard (вернуться на wireguard можно)
+	Masque    WarpMasqueInfo    `json:"masque"`
 }
 
 // WarpState возвращает состояние для окна WARP.
 func (c *Core) WarpState() WarpState {
-	st := WarpState{Enabled: c.warpOn, Auto: c.warpAutoOn(), Down: c.warpDown.Load(), Current: c.profileOf(), Manual: map[string]string{}}
+	st := WarpState{Transport: WarpTransportOf(c.cfg.WarpTransport), Enabled: c.warpOn, Auto: c.warpAutoOn(), Down: c.warpDown.Load(), Current: c.profileOf(), Manual: map[string]string{}}
 	c.wsMu.Lock()
 	st.Scanning = c.wsRunning
 	c.wsMu.Unlock()
 	if p, ok := c.RememberedWarpProfile(); ok {
 		st.Remembered = &p
 	}
-	for _, k := range []string{SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, SetWarpMaskHost, SetWarpBrowser} {
+	for _, k := range append([]string{SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, SetWarpMaskHost, SetWarpBrowser}, warpMasqueKeys...) {
 		if v, _, _ := c.st.Setting(k); v != "" {
 			st.Manual[k] = v
 		}
 	}
 	if c.warpAcc != nil {
 		st.AddrV4 = c.warpAcc.AddrV4
+		if c.warpAcc.HasAWG() {
+			st.OwnAWG = c.warpAcc.AWG
+		}
+		if c.warpMasque() {
+			st.AddrV4 = c.warpAcc.Masque.AddrV4
+		}
 	}
+	if v, _, _ := c.st.Setting(SetWarpProfileSource); v == "auto" {
+		for _, k := range warpProfileKeys {
+			if st.Manual[k] != "" {
+				st.AutoProfile = true
+				break
+			}
+		}
+	}
+	st.HasMasque = c.warpHasMasqueOnDisk()
+	st.HasWG = c.warpHasWireGuardOnDisk()
+	st.Masque = c.warpMasqueInfo()
 	return st
 }
 
@@ -558,10 +691,15 @@ func (c *Core) SetWarpParams(vals map[string]string) error {
 			return err
 		}
 	}
+	manual := false
 	for k, v := range vals {
 		if err := c.st.SetSetting(k, v); err != nil {
 			return err
 		}
+		manual = manual || isWarpProfileKey(k)
+	}
+	if manual {
+		_ = c.st.SetSetting(SetWarpProfileSource, "") // профиль теперь задан пользователем
 	}
 	c.rememberManualWarpProfile()
 	return nil

@@ -134,3 +134,22 @@ func TestOwnAcceptsWGQuickConfig(t *testing.T) {
 		t.Fatal("текст без серверов должен отклоняться")
 	}
 }
+
+// Свой сервер виден при фильтре «только живые», даже пока не проверен (иначе после добавления он пропадает до круга проверок).
+func TestOwnNodeVisibleInAliveFilterBeforeFirstCheck(t *testing.T) {
+	c := startCore(t, t.TempDir())
+	if _, err := c.AddOwn(ownSS, "user"); err != nil {
+		t.Fatal(err)
+	}
+	vs, err := c.Nodes(NodesQuery{Alive: true, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, v := range vs {
+		found = found || v.Own
+	}
+	if !found {
+		t.Fatalf("новый свой сервер не виден при Alive: %d узлов", len(vs))
+	}
+}

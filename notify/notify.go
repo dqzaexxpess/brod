@@ -117,6 +117,7 @@ type detailJSON struct {
 	Reason       string   `json:"reason"`
 	Alternatives []string `json:"alternatives"`
 	Policy       string   `json:"policy"`
+	Change       string   `json:"change"`
 }
 
 func parseDetail(d string) detailJSON {
@@ -239,6 +240,18 @@ func (p *Presenter) Handle(e store.Event) {
 		_ = json.Unmarshal([]byte(e.Detail), &d)
 		summary, body := core.SubscriptionText(d.Kind, d.Stage, d.Source, d.Days, d.LeftPct)
 		p.s.Send(Notification{Summary: summary, Body: body, Urgency: Normal, Timeout: 12 * time.Second})
+	case core.EvNodeChanged:
+		if p.quiet(e) {
+			return
+		}
+		d := parseDetail(e.Detail)
+		if d.Change == "gone" {
+			p.s.Send(Notification{Summary: "Узел пропал из подписки", Urgency: Normal, Timeout: 12 * time.Second,
+				Body: fmt.Sprintf("%s больше не отдаётся источниками. Проверяю, отвечает ли он; если нет, сработает автозамена по настройке.", p.label(e.Node))})
+		} else {
+			p.s.Send(Notification{Summary: "Параметры узла обновились", Urgency: Normal, Timeout: 10 * time.Second,
+				Body: fmt.Sprintf("Подписка изменила %s: VPN переподключается с новыми параметрами.", p.label(e.Node))})
+		}
 	case core.EvRestoreFailed:
 		p.s.Send(Notification{Summary: "Сохранённый узел не поднялся", Urgency: Critical, Timeout: -1,
 			Body: "Автоматически другой узел не выбирается. Выберите узел: brodctl list, brodctl connect"})

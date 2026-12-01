@@ -1,0 +1,2250 @@
+diff --git a/adapter/inbound.go b/adapter/inbound.go
+index 2092ed4..4a2cf79 100644
+--- a/adapter/inbound.go
++++ b/adapter/inbound.go
+@@ -85,6 +85,7 @@ type InboundContext struct {
+ 	TLSRecordFragment         bool
+ 	TLSSpoof                  string
+ 	TLSSpoofMethod            tlsspoof.Method
++	Desync                    *option.DesyncOptions // lx: desync engine, replaces the three fields above for a connection
+ 
+ 	NetworkStrategy     *C.NetworkStrategy
+ 	NetworkType         []C.InterfaceType
+diff --git a/cmd/sing-box/cmd_schema_desync_test.go b/cmd/sing-box/cmd_schema_desync_test.go
+new file mode 100644
+index 0000000..cd0d1c4
+--- /dev/null
++++ b/cmd/sing-box/cmd_schema_desync_test.go
+@@ -0,0 +1,22 @@
++package main
++
++import (
++	"context"
++	"reflect"
++	"testing"
++
++	"github.com/sagernet/sing-box/include"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/schema"
++
++	"github.com/stretchr/testify/require"
++)
++
++// lx: desync engine — the generated schema carries the new keys (the custom DesyncPoints type describes itself).
++func TestSchemaHasDesyncKeys(t *testing.T) {
++	content, err := schema.Generate(include.Context(context.Background()), reflect.TypeFor[option.Options]())
++	require.NoError(t, err)
++	for _, key := range []string{`"desync"`, `"DesyncPoints"`, `"fake_ttl"`, `"pause_min_ms"`, `"decoy_count"`, `"decoy_quic_v2"`} {
++		require.Contains(t, string(content), key)
++	}
++}
+diff --git a/common/desync/conn.go b/common/desync/conn.go
+new file mode 100644
+index 0000000..f1a2ce5
+--- /dev/null
++++ b/common/desync/conn.go
+@@ -0,0 +1,234 @@
++package desync
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math/rand"
++	"net"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/common/tlsfragment"
++	"github.com/sagernet/sing-box/common/tlsspoof"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	F "github.com/sagernet/sing/common/format"
++	"github.com/sagernet/sing/common/logger"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// errUnavailable marks a fooling step that could not start and sent nothing, so the next step of the chain may be tried.
++var errUnavailable = errors.New("unavailable")
++
++func unavailable(message ...any) error {
++	return fmt.Errorf("%w: %s", errUnavailable, F.ToString(message...))
++}
++
++// fakeSettle is the pause between the fake leaving the socket and the swap of its pages for the real bytes (fake_linux.go).
++const fakeSettle = 30 * time.Millisecond
++
++// warned keeps each degradation message to one log line per process: a browser opens hundreds of connections.
++var warned sync.Map
++
++func warnOnce(ctx context.Context, log logger.ContextLogger, message string) {
++	if log == nil {
++		return
++	}
++	if _, loaded := warned.LoadOrStore(message, struct{}{}); !loaded {
++		log.WarnContext(ctx, message)
++	}
++}
++
++// Conn applies options to the first write of a connection (the ClientHello); everything after it passes through.
++type Conn struct {
++	net.Conn
++	ctx     context.Context
++	options *option.DesyncOptions
++	logger  logger.ContextLogger
++	done    bool
++	rnd     func(n int) int
++}
++
++// NewConn wraps conn; options must be validated (option.DesyncOptions.Validate). log may be nil.
++func NewConn(conn net.Conn, ctx context.Context, options *option.DesyncOptions, log logger.ContextLogger) *Conn {
++	return &Conn{Conn: conn, ctx: ctx, options: options, logger: log, rnd: rand.Intn}
++}
++
++func (c *Conn) Write(b []byte) (int, error) {
++	if c.done || len(b) == 0 {
++		return c.Conn.Write(b)
++	}
++	c.done = true
++	if !looksLikeClientHello(b) {
++		return c.Conn.Write(b)
++	}
++	sni := tf.IndexTLSServerName(b)
++	plan := BuildPlan(b, sni, c.options, c.rnd)
++	if len(plan.Segments) < 2 {
++		// nothing to cut at (the points fell outside the record, or only symbolic ones and no SNI): send it as it is
++		if c.logger != nil {
++			c.logger.DebugContext(c.ctx, "desync: no valid cut point in this ClientHello, sent as is")
++		}
++		return c.Conn.Write(b)
++	}
++	if err := c.send(b, sni, plan); err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
++
++func (c *Conn) send(b []byte, sni *tf.MyServerName, plan Plan) error {
++	// The kernel socket is looked up the way tlsfragment does it: only through wrappers that are transparent (ReaderReplaceable). Following
++	// every Upstream() would find the TCP socket under a proxy protocol conn, and bytes written to it directly would bypass the protocol.
++	tcp, _ := N.UnwrapReader(c.Conn).(*net.TCPConn)
++	var firstSent bool
++	if tcp != nil {
++		if err := tcp.SetNoDelay(true); err != nil {
++			return err
++		}
++		defer tcp.SetNoDelay(true) // Go's default for a dialled conn; tlsfragment's false would turn Nagle on for the rest of the connection
++		var err error
++		if firstSent, err = c.applyFooling(tcp, b, sni, plan); err != nil {
++			return err
++		}
++	} else if c.options.Fooling != "" || c.options.Disorder {
++		warnOnce(c.ctx, c.logger, "desync: no kernel TCP socket under the connection (a proxy outbound carries it); fake and disorder skipped, splitting only")
++	}
++	var err error
++	// a hole in the sequence (the first piece is waiting for its retransmission) means no ACK for the pieces after it: do not wait for one
++	hole := firstSent
++	for i, segment := range plan.Segments {
++		if i == 0 && firstSent {
++			if err = sleepContext(c.ctx, segment.Pause); err != nil {
++				return err
++			}
++			continue
++		}
++		payload := b[segment.Start:segment.End]
++		last := i == len(plan.Segments)-1
++		switch {
++		case segment.LowTTL && !hole && tcp != nil:
++			err = c.writeLowTTL(tcp, payload)
++			hole = true
++		case !last && !hole && tcp != nil:
++			err = tf.WriteAndWaitAck(c.ctx, tcp, payload, c.fallbackDelay())
++		default:
++			_, err = c.Conn.Write(payload)
++		}
++		if err != nil {
++			return err
++		}
++		if !last {
++			if err = sleepContext(c.ctx, segment.Pause); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++func (c *Conn) fallbackDelay() time.Duration { return C.TLSFragmentFallbackDelay }
++
++// writeLowTTL is the first piece of disorder: written with the expiring TTL, then the TTL is restored. The kernel stamps the TTL on a
++// segment while it builds it, inside this very write (NoDelay is on and the window is open), so restoring right after is safe; the
++// retransmission goes out with the restored value. Without a TTL control the piece is written as it is (a plain split) with one log line.
++func (c *Conn) writeLowTTL(tcp *net.TCPConn, payload []byte) error {
++	restore, err := PushTTL(tcp, c.options.EffectiveFakeTTL())
++	if err != nil {
++		warnOnce(c.ctx, c.logger, "desync: disorder unavailable on this platform ("+err.Error()+"); sending in order")
++		_, err = c.Conn.Write(payload)
++		return err
++	}
++	_, err = c.Conn.Write(payload)
++	restore()
++	return err
++}
++
++// applyFooling runs the chain of the fooling method; firstSent reports that the first piece is already in the kernel's queue (the page-cache
++// methods) and must not be written again. The chain degrades: a step that is unavailable is skipped with one log line, and when no step
++// works the plan runs without a fake. Disorder alone needs no fooling.
++func (c *Conn) applyFooling(tcp *net.TCPConn, b []byte, sni *tf.MyServerName, plan Plan) (firstSent bool, err error) {
++	if c.options.Fooling == "" {
++		return false, nil
++	}
++	ttl := c.options.EffectiveFakeTTL()
++	fakeSNI := c.options.EffectiveFakeSNI()
++	fileStep := func(md5 bool) error {
++		end := plan.Segments[0].End
++		return sendFakeViaFile(c.ctx, tcp, BuildDecoy(b, sni, end, fakeSNI), b[:end], ttl, md5, fakeSettle)
++	}
++	rawStep := func(method tlsspoof.Method) error {
++		injector, err := tlsspoof.NewInjector(tcp, method)
++		if err != nil {
++			return unavailable(err)
++		}
++		defer injector.Close()
++		hello, err := tlsspoof.BuildFakeClientHello(fakeSNI)
++		if err != nil {
++			return unavailable(err)
++		}
++		if err = injector.Inject(hello); err != nil {
++			return unavailable(err)
++		}
++		return nil
++	}
++	type step struct {
++		name string
++		run  func() (sentFirst bool, err error)
++	}
++	file := func(name string, md5 bool) step {
++		return step{name, func() (bool, error) { return true, fileStep(md5) }}
++	}
++	raw := func(name string, method tlsspoof.Method) step {
++		return step{name, func() (bool, error) { return false, rawStep(method) }}
++	}
++	var chain []step
++	switch c.options.Fooling {
++	case option.DesyncFoolingTTL:
++		chain = []step{file("ttl", false), raw("badseq (raw)", tlsspoof.MethodWrongSequence)}
++	case option.DesyncFoolingMD5Sig:
++		chain = []step{file("md5sig", true), file("ttl", false), raw("badseq (raw)", tlsspoof.MethodWrongSequence)}
++	case option.DesyncFoolingBadSum:
++		chain = []step{raw("badsum (raw)", tlsspoof.MethodWrongChecksum), file("ttl", false)}
++	case option.DesyncFoolingBadSeq:
++		chain = []step{raw("badseq (raw)", tlsspoof.MethodWrongSequence), file("ttl", false)}
++	}
++	for i, s := range chain {
++		sentFirst, err := s.run()
++		if err == nil {
++			if i > 0 {
++				warnOnce(c.ctx, c.logger, "desync: fooling "+c.options.Fooling+" degraded to "+s.name)
++			}
++			return sentFirst, nil
++		}
++		if !errors.Is(err, errUnavailable) {
++			return false, err
++		}
++		if c.logger != nil {
++			c.logger.DebugContext(c.ctx, "desync: ", s.name, ": ", err)
++		}
++	}
++	warnOnce(c.ctx, c.logger, "desync: fooling "+c.options.Fooling+" is unavailable here (no privileges or platform support); fake skipped, splitting only")
++	return false, nil
++}
++
++func sleepContext(ctx context.Context, d time.Duration) error {
++	if d <= 0 {
++		return nil
++	}
++	timer := time.NewTimer(d)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-timer.C:
++		return nil
++	}
++}
++
++func (c *Conn) ReaderReplaceable() bool { return true }
++
++func (c *Conn) WriterReplaceable() bool { return c.done }
++
++func (c *Conn) Upstream() any { return c.Conn }
+diff --git a/common/desync/conn_test.go b/common/desync/conn_test.go
+new file mode 100644
+index 0000000..00bf280
+--- /dev/null
++++ b/common/desync/conn_test.go
+@@ -0,0 +1,203 @@
++package desync
++
++import (
++	"context"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++	"syscall"
++)
++
++// readChunks collects what a listener receives from one connection: every Read is a chunk, which on loopback is a segment
++// (or several coalesced ones: the tests keep pauses long enough to tell them apart).
++func serve(t *testing.T) (addr string, chunks chan [][]byte) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	chunks = make(chan [][]byte, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer c.Close()
++		var got [][]byte
++		buf := make([]byte, 65535)
++		c.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
++		for {
++			n, err := c.Read(buf)
++			if n > 0 {
++				got = append(got, append([]byte(nil), buf[:n]...))
++			}
++			if err != nil {
++				break
++			}
++		}
++		chunks <- got
++	}()
++	return ln.Addr().String(), chunks
++}
++
++func flatten(chunks [][]byte) (all []byte) {
++	for _, c := range chunks {
++		all = append(all, c...)
++	}
++	return
++}
++
++func TestConnSplitsAndKeepsBytes(t *testing.T) {
++	hello, _ := testHello(t, "www.example.com")
++	addr, chunks := serve(t)
++	raw, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn := NewConn(raw, context.Background(), &option.DesyncOptions{Split: []string{"5", "sni_mid", "sni_end"}, PauseMinMS: 30, PauseMaxMS: 40}, nil)
++	start := time.Now()
++	if n, err := conn.Write(hello); err != nil || n != len(hello) {
++		t.Fatalf("Write = %d, %v", n, err)
++	}
++	if elapsed := time.Since(start); elapsed < 3*30*time.Millisecond {
++		t.Fatalf("three pauses of >= 30 ms took only %v", elapsed)
++	}
++	if _, err = conn.Write([]byte("tail")); err != nil { // the second write passes through
++		t.Fatal(err)
++	}
++	raw.(*net.TCPConn).CloseWrite()
++	got := <-chunks
++	if string(flatten(got)) != string(hello)+"tail" {
++		t.Fatal("the stream differs from what was written")
++	}
++	if len(got) < 4 {
++		t.Fatalf("expected the ClientHello in 4 chunks, got %d chunks: %d", len(got), len(got))
++	}
++	if len(got[0]) != 5 {
++		t.Fatalf("first chunk is %d bytes, want 5", len(got[0]))
++	}
++}
++
++func TestConnPassesNonTLSAndSecondWrite(t *testing.T) {
++	addr, chunks := serve(t)
++	raw, _ := net.Dial("tcp", addr)
++	conn := NewConn(raw, context.Background(), &option.DesyncOptions{Split: []string{"3"}, PauseMinMS: 50}, nil)
++	start := time.Now()
++	conn.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
++	if time.Since(start) > 40*time.Millisecond {
++		t.Fatal("a non-TLS first write was cut")
++	}
++	raw.(*net.TCPConn).CloseWrite()
++	if got := <-chunks; len(got) != 1 {
++		t.Fatalf("%d chunks, want 1", len(got))
++	}
++}
++
++// Disorder on loopback: a TTL of 4 does not drop anything there, so the stream must arrive complete and in order, and the socket
++// must have its normal TTL back afterwards.
++func TestConnDisorderRestoresTTL(t *testing.T) {
++	hello, _ := testHello(t, "www.example.com")
++	addr, chunks := serve(t)
++	raw, _ := net.Dial("tcp", addr)
++	before := socketTTL(t, raw)
++	conn := NewConn(raw, context.Background(), &option.DesyncOptions{Split: []string{"sni_mid"}, Disorder: true, FakeTTL: 4}, nil)
++	if _, err := conn.Write(hello); err != nil {
++		t.Fatal(err)
++	}
++	if after := socketTTL(t, raw); after != before {
++		t.Fatalf("TTL %d after the write, was %d", after, before)
++	}
++	raw.(*net.TCPConn).CloseWrite()
++	if got := <-chunks; string(flatten(got)) != string(hello) {
++		t.Fatal("disorder lost or reordered bytes on loopback")
++	}
++}
++
++func socketTTL(t *testing.T, conn net.Conn) int {
++	t.Helper()
++	sc, ok := common.Cast[syscall.Conn](conn)
++	if !ok {
++		t.Fatal("no syscall conn")
++	}
++	restore, err := PushTTL(sc, 9) // PushTTL reads the old value and restore writes it back; read the live one through a second push
++	if err != nil {
++		t.Skip("TTL control unavailable: ", err)
++	}
++	restore()
++	return currentTTL(t, sc)
++}
++
++// A conn that hides the kernel socket: the fooling chain and disorder degrade to a plain split instead of failing.
++type hidden struct{ net.Conn }
++
++func TestConnDegradesWithoutKernelSocket(t *testing.T) {
++	hello, _ := testHello(t, "www.example.com")
++	client, server := net.Pipe()
++	defer client.Close()
++	done := make(chan []byte)
++	go func() { b, _ := io.ReadAll(server); done <- b }()
++	conn := NewConn(hidden{client}, context.Background(), &option.DesyncOptions{Split: []string{"sni_mid"}, Disorder: true, Fooling: option.DesyncFoolingTTL}, nil)
++	if _, err := conn.Write(hello); err != nil {
++		t.Fatalf("a hidden socket must not fail the write: %v", err)
++	}
++	client.Close()
++	if got := <-done; string(got) != string(hello) {
++		t.Fatal("bytes differ after degradation")
++	}
++}
++
++// xorConn stands for a proxy protocol conn: it has an Upstream() to the TCP socket, is not replaceable (the protocol transforms what is
++// written) and changes every byte. Bytes that reach the socket without passing through Write would arrive untransformed.
++type xorConn struct{ net.Conn }
++
++func (c xorConn) Write(b []byte) (int, error) {
++	out := make([]byte, len(b))
++	for i := range b {
++		out[i] = b[i] ^ 0x5a
++	}
++	if _, err := c.Conn.Write(out); err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
++
++func (c xorConn) Upstream() any { return c.Conn }
++
++// Regression: a transforming conn over a TCP socket must never be bypassed. Every tactic that touches the socket (fake, TTL, ack waits)
++// needs the kernel socket found through transparent wrappers only; with this conn the engine may only split through Write.
++func TestConnNeverBypassesProxyConn(t *testing.T) {
++	hello, _ := testHello(t, "www.example.com")
++	for name, options := range map[string]*option.DesyncOptions{
++		"split":    {Split: []string{"5", "sni_mid"}, PauseMinMS: 5},
++		"disorder": {Split: []string{"5", "sni_mid"}, Disorder: true},
++		"ttl":      {Split: []string{"sni_end", "sni_end+3"}, Fooling: option.DesyncFoolingTTL},
++		"md5sig":   {Split: []string{"sni_end"}, Fooling: option.DesyncFoolingMD5Sig, Disorder: true},
++		"badseq":   {Split: []string{"3"}, Fooling: option.DesyncFoolingBadSeq},
++	} {
++		t.Run(name, func(t *testing.T) {
++			addr, chunks := serve(t)
++			raw, err := net.Dial("tcp", addr)
++			if err != nil {
++				t.Fatal(err)
++			}
++			conn := NewConn(xorConn{raw}, context.Background(), options, nil)
++			if n, err := conn.Write(hello); err != nil || n != len(hello) {
++				t.Fatalf("Write = %d, %v", n, err)
++			}
++			raw.(*net.TCPConn).CloseWrite()
++			got := flatten(<-chunks)
++			want := make([]byte, len(hello))
++			for i := range hello {
++				want[i] = hello[i] ^ 0x5a
++			}
++			if string(got) != string(want) {
++				t.Fatalf("the server saw %d bytes that are not the transformed stream (bytes bypassed the proxy conn)", len(got))
++			}
++		})
++	}
++}
+diff --git a/common/desync/fake_linux.go b/common/desync/fake_linux.go
+new file mode 100644
+index 0000000..c5c146d
+--- /dev/null
++++ b/common/desync/fake_linux.go
+@@ -0,0 +1,167 @@
++//go:build linux
++
++package desync
++
++import (
++	"context"
++	"encoding/binary"
++	"fmt"
++	"net"
++	"net/netip"
++	"os"
++	"syscall"
++	"time"
++
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++
++	"golang.org/x/sys/unix"
++)
++
++// fakeSupported: this build can send the fake without privileges (Linux and Android).
++const fakeSupported = true
++
++// sendFakeViaFile sends decoy as the first bytes of the stream so that the DPI sees it and the server does not, then makes the kernel
++// resend them as real: the trick the ByeDPI project describes, written here from the description.
++//
++// decoy goes into the send queue as file pages (sendfile from a memfd), with a TTL that expires on the way (or with a TCP-MD5 option the
++// server cannot verify). Once the segment has left, the pages are overwritten with real (same length) and the TTL (or the key) is
++// restored; the segment is never acknowledged, so after the retransmission timeout, or after three duplicate ACKs caused by the pieces
++// that follow, the kernel retransmits it from the same pages: now with the normal TTL and the real bytes. The server therefore gets the
++// first piece late and out of order. The cost is that delay (>= 200 ms when nothing follows to trigger a fast retransmit).
++//
++// Nothing is sent on an errUnavailable result. After any other error the connection is in an unknown state.
++func sendFakeViaFile(ctx context.Context, tcp *net.TCPConn, decoy, real []byte, ttl int, md5 bool, settle time.Duration) error {
++	if len(decoy) != len(real) {
++		return E.New("desync: decoy and real piece differ in length")
++	}
++	if tcp == nil {
++		return unavailable("no kernel TCP socket")
++	}
++	file, err := newFakeFile()
++	if err != nil {
++		return unavailable("no memfd or temporary file: ", err)
++	}
++	defer file.Close()
++	if _, err = file.WriteAt(decoy, 0); err != nil {
++		return unavailable("write the decoy: ", err)
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return unavailable("syscall conn: ", err)
++	}
++	var restoreFooling func()
++	if md5 {
++		restoreFooling, err = pushMD5Key(raw, tcp.RemoteAddr())
++		if err != nil {
++			return unavailable("TCP_MD5SIG: ", err)
++		}
++	} else {
++		restoreFooling, err = PushTTL(tcp, ttl)
++		if err != nil {
++			return unavailable(err)
++		}
++	}
++	sendErr := sendfileAll(raw, file, len(decoy))
++	if sendErr == nil {
++		// the segment must be on the wire before its pages change; a few ms cover the qdisc and the NIC queue
++		sendErr = sleepContext(ctx, settle)
++	}
++	restoreFooling()
++	if sendErr != nil {
++		return E.Cause(sendErr, "send the decoy")
++	}
++	if _, err = file.WriteAt(real, 0); err != nil {
++		return E.Cause(err, "swap the decoy for the real piece")
++	}
++	return nil
++}
++
++func newFakeFile() (*os.File, error) {
++	fd, err := unix.MemfdCreate("brod-desync", unix.MFD_CLOEXEC)
++	if err == nil {
++		return os.NewFile(uintptr(fd), "brod-desync"), nil
++	}
++	// Android may forbid memfd_create to an app; an unlinked temporary file has the same page-cache semantics
++	file, fileErr := os.CreateTemp("", "brod-desync-*")
++	if fileErr != nil {
++		return nil, fmt.Errorf("%v; %v", err, fileErr)
++	}
++	_ = os.Remove(file.Name())
++	return file, nil
++}
++
++func sendfileAll(raw syscall.RawConn, file *os.File, size int) error {
++	var offset int64
++	var sendErr error
++	err := raw.Write(func(fd uintptr) bool {
++		for offset < int64(size) {
++			n, err := unix.Sendfile(int(fd), int(file.Fd()), &offset, size-int(offset))
++			if err == unix.EAGAIN {
++				return false
++			}
++			if err != nil {
++				sendErr = err
++				return true
++			}
++			if n == 0 {
++				sendErr = E.New("sendfile wrote nothing")
++				return true
++			}
++		}
++		return true
++	})
++	if err != nil {
++		return err
++	}
++	return sendErr
++}
++
++// tcpMD5Sig is struct tcp_md5sig of the kernel (include/uapi/linux/tcp.h): sockaddr_storage, flags, prefixlen, keylen, ifindex, key[80].
++const tcpMD5SigSize = 128 + 1 + 1 + 2 + 4 + 80
++
++func md5KeyRequest(remote netip.AddrPort, keyLen int) []byte {
++	request := make([]byte, tcpMD5SigSize)
++	addr := remote.Addr().Unmap()
++	if addr.Is4() {
++		// sockaddr_in: family (host order), port, addr
++		binary.NativeEndian.PutUint16(request, unix.AF_INET)
++		a := addr.As4()
++		copy(request[4:8], a[:])
++	} else {
++		// sockaddr_in6: family, port, flowinfo, addr, scope id
++		binary.NativeEndian.PutUint16(request, unix.AF_INET6)
++		a := addr.As16()
++		copy(request[8:24], a[:])
++	}
++	// tcpm_keylen sits after flags and prefixlen; host byte order
++	binary.NativeEndian.PutUint16(request[130:], uint16(keyLen))
++	if keyLen > 0 {
++		copy(request[tcpMD5SigSize-80:], "brod-desync-fake-key")
++	}
++	return request
++}
++
++// pushMD5Key installs a TCP-MD5 key for the peer on the socket, so that every segment sent from now on carries an MD5 signature option the
++// server (which has no key) discards; the returned function deletes the key again (keylen 0 deletes). The kernel option is optional
++// (CONFIG_TCP_MD5SIG), so the failure is a normal "unavailable".
++func pushMD5Key(raw syscall.RawConn, remoteAddr net.Addr) (restore func(), err error) {
++	remote := M.AddrPortFromNet(remoteAddr)
++	if !remote.IsValid() {
++		return nil, E.New("invalid remote address")
++	}
++	var setErr error
++	if err = raw.Control(func(fd uintptr) {
++		setErr = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_MD5SIG, string(md5KeyRequest(remote, 20)))
++	}); err != nil {
++		return nil, err
++	}
++	if setErr != nil {
++		return nil, setErr
++	}
++	return func() {
++		_ = raw.Control(func(fd uintptr) {
++			_ = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_MD5SIG, string(md5KeyRequest(remote, 0)))
++		})
++	}, nil
++}
+diff --git a/common/desync/fake_linux_test.go b/common/desync/fake_linux_test.go
+new file mode 100644
+index 0000000..5c6ae72
+--- /dev/null
++++ b/common/desync/fake_linux_test.go
+@@ -0,0 +1,107 @@
++//go:build linux
++
++package desync
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// The page-cache fake with the TCP-MD5 mark, end to end on loopback: the receiver has no key, so it discards the marked decoy; the
++// real bytes must arrive after the kernel's retransmission, and the decoy must never be seen. This is the one mechanism of the engine that
++// can be proved without a network path, and it proves the part that matters (the swap of the pages under a queued segment).
++// Skipped where the kernel lacks TCP_MD5SIG.
++func TestSendFakeViaFileMD5(t *testing.T) {
++	hello, sni := testHello(t, "www.example.com")
++	end := sni.Index + 5
++	addr, chunks := serve(t)
++	raw, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer raw.Close()
++	decoy := BuildDecoy(hello, sni, end, "www.google.com")
++	err = sendFakeViaFile(context.Background(), raw.(*net.TCPConn), decoy, hello[:end], 4, true, 30*time.Millisecond)
++	if errors.Is(err, errUnavailable) {
++		t.Skip("rootless fake unavailable here: ", err)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = raw.Write(hello[end:]); err != nil { // the rest of the record queues behind the hole
++		t.Fatal(err)
++	}
++	raw.(*net.TCPConn).CloseWrite()
++	got := flatten(<-chunks)
++	if string(got) != string(hello) {
++		if len(got) >= end && string(got[:end]) == string(decoy) {
++			t.Fatal("the decoy reached the server: the MD5 mark did not make it drop")
++		}
++		t.Fatalf("server received %d bytes, expected the real %d (retransmission did not carry the real piece?)", len(got), len(hello))
++	}
++}
++
++// ttlOf reads IP_TTL of the socket under conn.
++func ttlOf(t *testing.T, conn *net.TCPConn) int {
++	t.Helper()
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var ttl int
++	var getErr error
++	if err = raw.Control(func(fd uintptr) { ttl, getErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL) }); err != nil {
++		t.Fatal(err)
++	}
++	if getErr != nil {
++		t.Fatal(getErr)
++	}
++	return ttl
++}
++
++// The page-cache fake with a short TTL (fooling=ttl), on loopback. Loopback never decrements the TTL, so the decoy is NOT dropped here
++// and this test cannot prove that a real path drops it; what it does prove is everything that does not depend on a router:
++// the sendfile + page swap path runs without error where the kernel allows it, the TTL of the socket is restored afterwards, the stream
++// is consistent (the tail after the decoy piece is intact, the first piece is the real one or the decoy, never a mix) and nothing is lost.
++// Where the build or the kernel cannot do it, the test skips with the reason. A drop on a routed path is checked by hand on a device.
++func TestSendFakeViaFileTTL(t *testing.T) {
++	hello, sni := testHello(t, "www.example.com")
++	end := sni.Index + 5
++	addr, chunks := serve(t)
++	raw, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer raw.Close()
++	tcp := raw.(*net.TCPConn)
++	before := ttlOf(t, tcp)
++	decoy := BuildDecoy(hello, sni, end, "www.google.com")
++	err = sendFakeViaFile(context.Background(), tcp, decoy, hello[:end], 1, false, 30*time.Millisecond)
++	if errors.Is(err, errUnavailable) {
++		t.Skip("rootless fake with a short TTL unavailable here: ", err)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	if after := ttlOf(t, tcp); after != before {
++		t.Fatalf("TTL of the socket was not restored: %d, was %d", after, before)
++	}
++	if _, err = tcp.Write(hello[end:]); err != nil {
++		t.Fatal(err)
++	}
++	tcp.CloseWrite()
++	got := flatten(<-chunks)
++	switch {
++	case string(got) == string(hello):
++		t.Log("the decoy was dropped and the real piece arrived after the retransmission")
++	case len(got) == len(hello) && string(got[:end]) == string(decoy) && string(got[end:]) == string(hello[end:]):
++		t.Log("loopback does not enforce the TTL: the decoy reached the server (expected here); the tail is intact")
++	default:
++		t.Fatalf("stream corrupted: server received %d bytes, expected %d; first piece is neither real nor decoy", len(got), len(hello))
++	}
++}
+diff --git a/common/desync/fake_other.go b/common/desync/fake_other.go
+new file mode 100644
+index 0000000..7db3a93
+--- /dev/null
++++ b/common/desync/fake_other.go
+@@ -0,0 +1,17 @@
++//go:build !linux
++
++package desync
++
++import (
++	"context"
++	"net"
++	"time"
++)
++
++// fakeSupported: no rootless fake here. The page-cache trick of fake_linux.go has no counterpart in Winsock or on macOS; raw fakes
++// (badsum, badseq) are still available where tlsspoof supports them.
++const fakeSupported = false
++
++func sendFakeViaFile(ctx context.Context, tcp *net.TCPConn, decoy, real []byte, ttl int, md5 bool, settle time.Duration) error {
++	return unavailable("the ttl/md5sig fake needs Linux or Android")
++}
+diff --git a/common/desync/plan.go b/common/desync/plan.go
+new file mode 100644
+index 0000000..4bfb3b5
+--- /dev/null
++++ b/common/desync/plan.go
+@@ -0,0 +1,156 @@
++// Package desync is the lx desync engine (Brod issue #2): it cuts the first TLS flight of a TCP connection at tunable points, can send the
++// first segment out of order and can precede it with a fake the server never accepts, to get past a DPI that reads the SNI of the first
++// packets. The ideas are the public ones (zapret, GoodbyeDPI, ByeDPI, SpoofDPI descriptions); the code is ours.
++//
++// The package has two halves: BuildPlan (this file) is pure and decides what to send, in what pieces and with what pauses; Conn (conn.go)
++// does the writes, the TTL games and the degradation. Only the planner is meant to be unit-tested without a network.
++package desync
++
++import (
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/sagernet/sing-box/common/tlsfragment"
++	"github.com/sagernet/sing-box/option"
++
++	"golang.org/x/net/publicsuffix"
++)
++
++// Segment is a piece of the first TLS flight, hello[Start:End].
++type Segment struct {
++	Start, End int
++	// LowTTL: send the piece with the low TTL (disorder; always the first one).
++	LowTTL bool
++	// Pause is the wait after this piece, before the next one; zero for the last.
++	Pause time.Duration
++}
++
++// Plan is the ordered list of pieces; len(Segments) == len(Cuts)+1.
++type Plan struct {
++	Cuts     []int
++	Segments []Segment
++}
++
++// looksLikeClientHello: a TLS handshake record whose first message is a ClientHello. Anything else (an HTTP request, a TLS 1.3 retry, a
++// protocol of its own) is passed through untouched.
++func looksLikeClientHello(b []byte) bool {
++	return len(b) > 5 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01
++}
++
++// ResolvePoint turns a point into an offset in hello; ok is false when the point cannot be placed (a symbol without an SNI, or an offset
++// outside the record). The result is not clamped: BuildPlan drops what is not strictly inside (0, len).
++func ResolvePoint(p option.DesyncPoint, hello []byte, sni *tf.MyServerName) (offset int, ok bool) {
++	if p.Kind == "" {
++		return p.Offset, true
++	}
++	if sni == nil {
++		return 0, false
++	}
++	var base int
++	switch p.Kind {
++	case option.DesyncPointSNIStart:
++		base = sni.Index
++	case option.DesyncPointSNIMid:
++		base = sni.Index + sni.Length/2
++	case option.DesyncPointSNIEnd:
++		base = sni.Index + sni.Length
++	case option.DesyncPointMidSLD:
++		base = sni.Index + midSLD(sni.ServerName)
++	case option.DesyncPointSNIExt:
++		// type(2) + length(2) + list length(2) + name type(1) + name length(2) sit before the name
++		base = sni.Index - 9
++	case option.DesyncPointExtStart:
++		// ExtensionsListLengthIndex is the 2-byte length of the extensions block; the first extension follows it
++		base = sni.ExtensionsListLengthIndex + 2
++	default:
++		return 0, false
++	}
++	return base + p.Offset, true
++}
++
++// midSLD is the offset inside host of the middle of the second-level label ("example" of www.example.co.uk), by the public suffix list.
++// With no registrable domain (an IP literal, a bare suffix, a single label) it falls back to the middle of the name.
++func midSLD(host string) int {
++	registrable, err := publicsuffix.EffectiveTLDPlusOne(strings.ToLower(host))
++	if err != nil || registrable == "" || len(registrable) > len(host) {
++		return len(host) / 2
++	}
++	labelStart := len(host) - len(registrable)
++	label := registrable
++	if dot := strings.IndexByte(registrable, '.'); dot > 0 {
++		label = registrable[:dot]
++	}
++	return labelStart + len(label)/2
++}
++
++// BuildPlan resolves the split points of options against hello and lays out the pieces. rnd(n) must return a number in [0, n); it is a
++// parameter so that the pauses are reproducible in tests. The points that fall outside the record or on the same byte are dropped; a plan
++// can therefore come out with a single piece, which the caller sends as it is. sni may be nil (no server name): symbolic points are
++// then dropped and absolute ones still apply.
++func BuildPlan(hello []byte, sni *tf.MyServerName, options *option.DesyncOptions, rnd func(n int) int) Plan {
++	points, _ := options.Parsed() // the options were validated at config load; a bad point would only be dropped
++	var cuts []int
++	for _, point := range points {
++		offset, ok := ResolvePoint(point, hello, sni)
++		if ok && offset > 0 && offset < len(hello) {
++			cuts = append(cuts, offset)
++		}
++	}
++	slices.Sort(cuts)
++	cuts = slices.Compact(cuts)
++	minMS, maxMS := options.PauseRangeMS()
++	plan := Plan{Cuts: cuts, Segments: make([]Segment, 0, len(cuts)+1)}
++	start := 0
++	for i := 0; i <= len(cuts); i++ {
++		end := len(hello)
++		if i < len(cuts) {
++			end = cuts[i]
++		}
++		segment := Segment{Start: start, End: end}
++		if i < len(cuts) {
++			pause := minMS
++			if maxMS > minMS {
++				pause += rnd(maxMS - minMS + 1)
++			}
++			segment.Pause = time.Duration(pause) * time.Millisecond
++		}
++		plan.Segments = append(plan.Segments, segment)
++		start = end
++	}
++	if options.Disorder && len(plan.Segments) > 1 {
++		plan.Segments[0].LowTTL = true
++	}
++	return plan
++}
++
++// BuildDecoy returns what the fake of the ttl and md5sig methods puts in the place of the first piece: the same bytes with the part of the
++// server name that lies inside hello[:end] overwritten by a host name of the same length built from fakeSNI. The fake must be exactly as
++// long as the piece because the real piece later takes its place in the kernel's send queue (see fake_linux.go). The record stays a
++// well-formed ClientHello prefix, so a DPI that parses it reads fakeSNI (or a prefix of it).
++func BuildDecoy(hello []byte, sni *tf.MyServerName, end int, fakeSNI string) []byte {
++	decoy := slices.Clone(hello[:end])
++	if sni == nil || sni.Length <= 0 {
++		return decoy
++	}
++	name := decoyHost(fakeSNI, sni.Length)
++	for i := 0; i < sni.Length; i++ {
++		if pos := sni.Index + i; pos < end {
++			decoy[pos] = name[i]
++		}
++	}
++	return decoy
++}
++
++// decoyHost is a host-name-looking string of exactly n bytes: fakeSNI cut to n, or padded in front with "w" (wwwwgoogle.com) when shorter.
++// A cut or padded name stays made of letters, digits, dots and hyphens; a trailing dot or hyphen from the cut is replaced by a letter.
++func decoyHost(fakeSNI string, n int) string {
++	if len(fakeSNI) >= n {
++		name := []byte(fakeSNI[:n])
++		for len(name) > 0 && (name[len(name)-1] == '.' || name[len(name)-1] == '-') {
++			name[len(name)-1] = 'a'
++		}
++		return string(name)
++	}
++	return strings.Repeat("w", n-len(fakeSNI)) + fakeSNI
++}
+diff --git a/common/desync/plan_test.go b/common/desync/plan_test.go
+new file mode 100644
+index 0000000..f34a4e4
+--- /dev/null
++++ b/common/desync/plan_test.go
+@@ -0,0 +1,228 @@
++package desync
++
++import (
++	"encoding/binary"
++	"math/rand"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/common/tlsfragment"
++	"github.com/sagernet/sing-box/common/tlsspoof"
++	"github.com/sagernet/sing-box/option"
++)
++
++func testHello(t *testing.T, name string) ([]byte, *tf.MyServerName) {
++	t.Helper()
++	hello, err := tlsspoof.BuildFakeClientHello(name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sni := tf.IndexTLSServerName(hello)
++	if sni == nil || string(hello[sni.Index:sni.Index+sni.Length]) != name {
++		t.Fatalf("test ClientHello: SNI not located: %+v", sni)
++	}
++	return hello, sni
++}
++
++func resolve(t *testing.T, spec string, hello []byte, sni *tf.MyServerName) int {
++	t.Helper()
++	point, err := option.ParseDesyncPoint(spec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	offset, ok := ResolvePoint(point, hello, sni)
++	if !ok {
++		t.Fatalf("%s: not resolved", spec)
++	}
++	return offset
++}
++
++func TestResolveSymbolicPoints(t *testing.T) {
++	const name = "www.example.co.uk"
++	hello, sni := testHello(t, name)
++	start := resolve(t, "sni_start", hello, sni)
++	end := resolve(t, "sni_end", hello, sni)
++	if string(hello[start:end]) != name {
++		t.Fatalf("sni_start..sni_end = %q", hello[start:end])
++	}
++	if mid := resolve(t, "sni_mid", hello, sni); mid != start+len(name)/2 {
++		t.Fatalf("sni_mid = %d", mid)
++	}
++	// second-level label "example" by the public suffix list (co.uk is the suffix): its middle, not the middle of the host
++	if got, want := resolve(t, "midsld", hello, sni), start+strings.Index(name, "example")+len("example")/2; got != want {
++		t.Fatalf("midsld = %d, want %d", got, want)
++	}
++	if got := resolve(t, "midsld+1", hello, sni) - resolve(t, "midsld", hello, sni); got != 1 {
++		t.Fatalf("midsld+1 shift = %d", got)
++	}
++	if got := resolve(t, "sni_end-2", hello, sni); got != end-2 {
++		t.Fatalf("sni_end-2 = %d", got)
++	}
++	// server_name extension starts with its type 0x0000
++	ext := resolve(t, "sni_ext", hello, sni)
++	if hello[ext] != 0 || hello[ext+1] != 0 {
++		t.Fatalf("sni_ext does not point at the extension type: % x", hello[ext:ext+4])
++	}
++	// the extensions block is the tail of a ClientHello: its length field counts everything up to the end of the record
++	extStart := resolve(t, "ext_start", hello, sni)
++	if int(binary.BigEndian.Uint16(hello[extStart-2:])) != len(hello)-extStart {
++		t.Fatalf("ext_start %d is not right after the extensions length", extStart)
++	}
++	if extStart > ext {
++		t.Fatalf("the first extension (%d) must not lie after the SNI one (%d)", extStart, ext)
++	}
++}
++
++func TestMidSLDFallback(t *testing.T) {
++	for host, want := range map[string]int{
++		"example.com":       3, // "example": 7/2
++		"a.b.example.co.uk": 7, // 4 + 7/2
++		"localhost":         4, // no registrable domain: middle of the name
++		"co.uk":             2, // a bare public suffix: middle of the name
++		"192.168.1.1":       5, // an IP literal: middle of the name
++		"www.EXAMPLE.org":   7, // case-insensitive: 4 + 7/2
++	} {
++		if got := midSLD(host); got != want {
++			t.Errorf("midSLD(%q) = %d, want %d", host, got, want)
++		}
++	}
++}
++
++func opts(split []string, mutate func(*option.DesyncOptions)) *option.DesyncOptions {
++	o := &option.DesyncOptions{Split: split}
++	if mutate != nil {
++		mutate(o)
++	}
++	return o
++}
++
++func TestBuildPlanCuts(t *testing.T) {
++	hello, sni := testHello(t, "www.example.com")
++	n := len(hello)
++	start := sni.Index
++	rnd := rand.New(rand.NewSource(1)).Intn
++
++	plan := BuildPlan(hello, sni, opts([]string{"sni_end", "2", "sni_start", "sni_start", "0x"[:0] + "1"}, nil), rnd)
++	want := []int{1, 2, start, start + sni.Length}
++	if len(plan.Cuts) != len(want) {
++		t.Fatalf("cuts = %v, want %v (sorted, duplicates merged)", plan.Cuts, want)
++	}
++	for i := range want {
++		if plan.Cuts[i] != want[i] {
++			t.Fatalf("cuts = %v, want %v", plan.Cuts, want)
++		}
++	}
++	// the pieces tile the record
++	pos := 0
++	for i, s := range plan.Segments {
++		if s.Start != pos || s.End <= s.Start {
++			t.Fatalf("segment %d = %+v, expected to start at %d", i, s, pos)
++		}
++		pos = s.End
++	}
++	if pos != n || len(plan.Segments) != len(plan.Cuts)+1 {
++		t.Fatalf("segments end at %d of %d, %d segments for %d cuts", pos, n, len(plan.Segments), len(plan.Cuts))
++	}
++
++	// outside (0, len) is dropped
++	plan = BuildPlan(hello, sni, opts([]string{"5", "65535", "sni_start-1000"}, nil), rnd)
++	if len(plan.Cuts) != 1 || plan.Cuts[0] != 5 {
++		t.Fatalf("cuts = %v, want [5]", plan.Cuts)
++	}
++	// a single piece: the caller sends it as it is
++	if plan = BuildPlan(hello, sni, opts([]string{"65535"}, nil), rnd); len(plan.Segments) != 1 || plan.Segments[0].End != n {
++		t.Fatalf("plan = %+v", plan)
++	}
++	// without an SNI the symbolic points go away and the absolute ones stay
++	plan = BuildPlan(hello, nil, opts([]string{"sni_mid", "midsld", "7"}, nil), rnd)
++	if len(plan.Cuts) != 1 || plan.Cuts[0] != 7 {
++		t.Fatalf("cuts without SNI = %v, want [7]", plan.Cuts)
++	}
++	// the default is sni_mid
++	plan = BuildPlan(hello, sni, &option.DesyncOptions{Disorder: true}, rnd)
++	if len(plan.Cuts) != 1 || plan.Cuts[0] != sni.Index+sni.Length/2 {
++		t.Fatalf("default cuts = %v", plan.Cuts)
++	}
++}
++
++func TestBuildPlanPausesAndDisorder(t *testing.T) {
++	hello, sni := testHello(t, "www.example.com")
++	rnd := rand.New(rand.NewSource(7)).Intn
++	plan := BuildPlan(hello, sni, opts([]string{"2", "4", "6", "8"}, func(o *option.DesyncOptions) { o.PauseMinMS, o.PauseMaxMS = 10, 40 }), rnd)
++	seen := map[time.Duration]bool{}
++	for i, s := range plan.Segments {
++		last := i == len(plan.Segments)-1
++		if last && s.Pause != 0 {
++			t.Fatalf("the last piece has a pause %v", s.Pause)
++		}
++		if !last {
++			if s.Pause < 10*time.Millisecond || s.Pause > 40*time.Millisecond {
++				t.Fatalf("pause %v outside 10..40 ms", s.Pause)
++			}
++			seen[s.Pause] = true
++		}
++		if s.LowTTL {
++			t.Fatal("LowTTL without disorder")
++		}
++	}
++	if len(seen) < 2 {
++		t.Fatalf("pauses do not vary: %v", seen)
++	}
++	// only the minimum: a fixed pause
++	plan = BuildPlan(hello, sni, opts([]string{"2", "4"}, func(o *option.DesyncOptions) { o.PauseMinMS = 25 }), rnd)
++	if plan.Segments[0].Pause != 25*time.Millisecond || plan.Segments[1].Pause != 25*time.Millisecond {
++		t.Fatalf("fixed pause: %+v", plan.Segments)
++	}
++	// disorder marks the first piece only
++	plan = BuildPlan(hello, sni, opts([]string{"2", "4"}, func(o *option.DesyncOptions) { o.Disorder = true }), rnd)
++	if !plan.Segments[0].LowTTL || plan.Segments[1].LowTTL || plan.Segments[2].LowTTL {
++		t.Fatalf("disorder flags: %+v", plan.Segments)
++	}
++	// same seed, same pauses
++	a := BuildPlan(hello, sni, opts([]string{"2", "4"}, func(o *option.DesyncOptions) { o.PauseMaxMS = 100 }), rand.New(rand.NewSource(3)).Intn)
++	b := BuildPlan(hello, sni, opts([]string{"2", "4"}, func(o *option.DesyncOptions) { o.PauseMaxMS = 100 }), rand.New(rand.NewSource(3)).Intn)
++	if a.Segments[0].Pause != b.Segments[0].Pause || a.Segments[1].Pause != b.Segments[1].Pause {
++		t.Fatal("the planner is not deterministic for a given rnd")
++	}
++}
++
++func TestBuildDecoy(t *testing.T) {
++	hello, sni := testHello(t, "discord.com")
++	end := sni.Index + 4 // the first piece reaches into the name
++	decoy := BuildDecoy(hello, sni, end, "www.google.com")
++	if len(decoy) != end {
++		t.Fatalf("length %d, want %d", len(decoy), end)
++	}
++	if string(decoy[:sni.Index]) != string(hello[:sni.Index]) {
++		t.Fatal("bytes before the name changed")
++	}
++	if got, want := string(decoy[sni.Index:end]), decoyHost("www.google.com", sni.Length)[:4]; got != want {
++		t.Fatalf("decoy name part = %q, want %q", got, want)
++	}
++	if string(hello[sni.Index:end]) != "disc" {
++		t.Fatal("BuildDecoy modified its input")
++	}
++	// a piece that ends before the name is a plain copy
++	if got := BuildDecoy(hello, sni, sni.Index-1, "www.google.com"); string(got) != string(hello[:sni.Index-1]) {
++		t.Fatal("a piece before the name must not change")
++	}
++}
++
++func TestDecoyHost(t *testing.T) {
++	for _, c := range []struct {
++		fake string
++		n    int
++		want string
++	}{
++		{"www.google.com", 14, "www.google.com"},
++		{"www.google.com", 11, "www.google."[:10] + "a"}, // cut at a dot is not allowed to end the name
++		{"www.google.com", 20, "wwwwwwwww.google.com"[:0] + strings.Repeat("w", 6) + "www.google.com"},
++		{"a.io", 1, "a"},
++	} {
++		got := decoyHost(c.fake, c.n)
++		if len(got) != c.n || got != c.want {
++			t.Errorf("decoyHost(%q, %d) = %q, want %q", c.fake, c.n, got, c.want)
++		}
++	}
++}
+diff --git a/common/desync/ttl_other.go b/common/desync/ttl_other.go
+new file mode 100644
+index 0000000..461fdf8
+--- /dev/null
++++ b/common/desync/ttl_other.go
+@@ -0,0 +1,14 @@
++//go:build !unix && !windows
++
++package desync
++
++import (
++	"syscall"
++
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// PushTTL: no socket options on this platform.
++func PushTTL(conn syscall.Conn, ttl int) (restore func(), err error) {
++	return nil, E.New("TTL control is not supported on this platform")
++}
+diff --git a/common/desync/ttl_other_test.go b/common/desync/ttl_other_test.go
+new file mode 100644
+index 0000000..71a9918
+--- /dev/null
++++ b/common/desync/ttl_other_test.go
+@@ -0,0 +1,13 @@
++//go:build !unix
++
++package desync
++
++import (
++	"syscall"
++	"testing"
++)
++
++func currentTTL(t *testing.T, conn syscall.Conn) int {
++	t.Skip("reading the TTL is not implemented for tests on this platform")
++	return 0
++}
+diff --git a/common/desync/ttl_test.go b/common/desync/ttl_test.go
+new file mode 100644
+index 0000000..7f40b1c
+--- /dev/null
++++ b/common/desync/ttl_test.go
+@@ -0,0 +1,22 @@
++//go:build unix
++
++package desync
++
++import (
++	"syscall"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func currentTTL(t *testing.T, conn syscall.Conn) int {
++	t.Helper()
++	raw, _ := conn.SyscallConn()
++	var ttl int
++	var err error
++	raw.Control(func(fd uintptr) { ttl, err = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL) })
++	if err != nil {
++		t.Skip("cannot read IP_TTL: ", err)
++	}
++	return ttl
++}
+diff --git a/common/desync/ttl_unix.go b/common/desync/ttl_unix.go
+new file mode 100644
+index 0000000..22a2155
+--- /dev/null
++++ b/common/desync/ttl_unix.go
+@@ -0,0 +1,55 @@
++//go:build unix
++
++package desync
++
++import (
++	"syscall"
++
++	E "github.com/sagernet/sing/common/exceptions"
++
++	"golang.org/x/sys/unix"
++)
++
++// PushTTL sets the TTL (IPv4) and the hop limit (IPv6) of the socket under conn and returns the function that restores the previous
++// values. It needs no privileges. A dual-stack socket gets both options; the call fails only when neither could be set.
++func PushTTL(conn syscall.Conn, ttl int) (restore func(), err error) {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return nil, E.Cause(err, "syscall conn")
++	}
++	var (
++		fd           int
++		prev4, prev6 int
++		ok4, ok6     bool
++		set4, set6   bool
++		controlErr   error
++	)
++	controlErr = raw.Control(func(f uintptr) {
++		fd = int(f)
++		var e error
++		if prev4, e = unix.GetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL); e == nil {
++			ok4 = true
++		}
++		if prev6, e = unix.GetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS); e == nil {
++			ok6 = true
++		}
++		set4 = ok4 && unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL, ttl) == nil
++		set6 = ok6 && unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, ttl) == nil
++	})
++	if controlErr != nil {
++		return nil, E.Cause(controlErr, "control")
++	}
++	if !set4 && !set6 {
++		return nil, E.New("cannot set the TTL on the socket")
++	}
++	return func() {
++		_ = raw.Control(func(f uintptr) {
++			if set4 {
++				_ = unix.SetsockoptInt(int(f), unix.IPPROTO_IP, unix.IP_TTL, prev4)
++			}
++			if set6 {
++				_ = unix.SetsockoptInt(int(f), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, prev6)
++			}
++		})
++	}, nil
++}
+diff --git a/common/desync/ttl_windows.go b/common/desync/ttl_windows.go
+new file mode 100644
+index 0000000..f60fdd7
+--- /dev/null
++++ b/common/desync/ttl_windows.go
+@@ -0,0 +1,53 @@
++//go:build windows
++
++package desync
++
++import (
++	"syscall"
++
++	E "github.com/sagernet/sing/common/exceptions"
++
++	"golang.org/x/sys/windows"
++)
++
++// PushTTL: see ttl_unix.go. Winsock accepts IP_TTL and IPV6_UNICAST_HOPS without privileges.
++func PushTTL(conn syscall.Conn, ttl int) (restore func(), err error) {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return nil, E.Cause(err, "syscall conn")
++	}
++	var (
++		prev4, prev6 int
++		ok4, ok6     bool
++		set4, set6   bool
++	)
++	controlErr := raw.Control(func(f uintptr) {
++		h := windows.Handle(f)
++		var e error
++		if prev4, e = windows.GetsockoptInt(h, windows.IPPROTO_IP, windows.IP_TTL); e == nil {
++			ok4 = true
++		}
++		if prev6, e = windows.GetsockoptInt(h, windows.IPPROTO_IPV6, windows.IPV6_UNICAST_HOPS); e == nil {
++			ok6 = true
++		}
++		set4 = ok4 && windows.SetsockoptInt(h, windows.IPPROTO_IP, windows.IP_TTL, ttl) == nil
++		set6 = ok6 && windows.SetsockoptInt(h, windows.IPPROTO_IPV6, windows.IPV6_UNICAST_HOPS, ttl) == nil
++	})
++	if controlErr != nil {
++		return nil, E.Cause(controlErr, "control")
++	}
++	if !set4 && !set6 {
++		return nil, E.New("cannot set the TTL on the socket")
++	}
++	return func() {
++		_ = raw.Control(func(f uintptr) {
++			h := windows.Handle(f)
++			if set4 {
++				_ = windows.SetsockoptInt(h, windows.IPPROTO_IP, windows.IP_TTL, prev4)
++			}
++			if set6 {
++				_ = windows.SetsockoptInt(h, windows.IPPROTO_IPV6, windows.IPV6_UNICAST_HOPS, prev6)
++			}
++		})
++	}, nil
++}
+diff --git a/common/lxdatagram/decoy.go b/common/lxdatagram/decoy.go
+index e7dcb41..e5c2a4a 100644
+--- a/common/lxdatagram/decoy.go
++++ b/common/lxdatagram/decoy.go
+@@ -94,9 +94,9 @@ func GuardQUIC(attempt *lxsniffguard.Attempt, dialled any, record *adapter.Carri
+ 	if handshake.decision.Protect {
+ 		switch handshake.decision.Method {
+ 		case option.LXSniffGuardQUICDecoy:
+-			WriteSniffDecoy(conn, logger)
++			writeDecoys(conn, logger, "sniff decoy", func(int) []byte { return sniffDecoy }, handshake.decision)
+ 		case option.LXSniffGuardQUICDecoyV2:
+-			WriteSniffDecoyV2(conn, logger)
++			writeDecoys(conn, logger, "sniff decoy (QUIC v2)", func(length int) []byte { return sniffDecoyV2Sized(length) }, handshake.decision)
+ 		}
+ 	}
+ 	if attempt.Method(lxsniffguard.ProtoQUIC) == option.LXSniffGuardDelay {
+@@ -150,7 +150,16 @@ const quicV2Decoy = 1200
+ // 00 00 00 01) does not recognise it, and one that classifies a flow by its
+ // first datagram sees a QUIC flow it has no rule for.
+ func SniffDecoyV2() []byte {
+-	b := make([]byte, quicV2Decoy)
++	return sniffDecoyV2Sized(quicV2Decoy)
++}
++
++// sniffDecoyV2Sized is SniffDecoyV2 of a chosen length (lx: desync engine,
++// quic.decoy_length); a length below the long header is raised to the minimum.
++func sniffDecoyV2Sized(length int) []byte {
++	if length < 32 {
++		length = quicV2Decoy
++	}
++	b := make([]byte, length)
+ 	_, _ = rand.Read(b)
+ 	b[0] = 0xd0 | (b[0] & 0x03) // long header, fixed bit, v2 Initial type (01), random packet-number length
+ 	b[1], b[2], b[3], b[4] = 0x6b, 0x33, 0x43, 0xcf
+@@ -158,7 +167,7 @@ func SniffDecoyV2() []byte {
+ 	b[14] = 0 // source connection id length
+ 	b[15] = 0 // token length
+ 	// the length field (two-byte varint) covers the rest of the datagram
+-	n := quicV2Decoy - 18
++	n := length - 18
+ 	b[16], b[17] = 0x40|byte(n>>8), byte(n)
+ 	return b
+ }
+diff --git a/common/lxdatagram/decoy_burst.go b/common/lxdatagram/decoy_burst.go
+new file mode 100644
+index 0000000..a319984
+--- /dev/null
++++ b/common/lxdatagram/decoy_burst.go
+@@ -0,0 +1,65 @@
++package lxdatagram
++
++import (
++	"net"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/desync"
++	"github.com/sagernet/sing-box/common/lxsniffguard"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/logger"
++)
++
++// lx: desync engine — the shape of the sniff-guard decoys. quic.decoy_count
++// sends that many datagrams, quic.decoy_length sets the size of the QUIC v2
++// one (see option.LXSniffGuardQUICOptions), quic.decoy_ttl gives the decoys a
++// TTL that expires on the way: a DPI sees them, the server never does. All
++// three are soft: with the zero values the behaviour is the old one, and a
++// TTL that cannot be set (a conn without a kernel socket under it, an
++// unsupported platform) is logged at debug level and the decoys go out with
++// the normal TTL, which is harmless.
++
++// writeDecoys sends decision.DecoyCount decoys built by build(length) on conn.
++// A failed write is logged and otherwise ignored, as for the single decoy.
++func writeDecoys(conn net.Conn, log logger.Logger, name string, build func(length int) []byte, decision lxsniffguard.Decision) {
++	count := decision.DecoyCount
++	if count < 1 {
++		count = 1
++	}
++	if decision.DecoyTTL > 0 {
++		// only a conn with a kernel socket under it through transparent wrappers: on a detour path the nearest syscall.Conn is the
++		// carrier's own socket, whose TTL must not be touched
++		syscallConn, ok := common.Cast[syscall.Conn](conn)
++		ok = ok && kernelUnder(conn)
++		var restore func()
++		var err error
++		if ok {
++			restore, err = desync.PushTTL(syscallConn, decision.DecoyTTL)
++		}
++		if restore != nil {
++			defer restore()
++		} else if log != nil {
++			if err == nil {
++				err = errNoKernelConn
++			}
++			log.Debug(name, ": decoy_ttl not applied: ", err)
++		}
++	}
++	for i := 0; i < count; i++ {
++		_, err := conn.Write(build(decision.DecoyLength))
++		if log == nil {
++			continue
++		}
++		if err != nil {
++			log.Debug(name, " datagram not sent: ", err)
++		} else {
++			log.Trace(name, " datagram sent ahead of the QUIC Initial")
++		}
++	}
++}
++
++type decoyError string
++
++func (e decoyError) Error() string { return string(e) }
++
++const errNoKernelConn = decoyError("no kernel socket under the conn")
+diff --git a/common/lxdatagram/decoy_burst_test.go b/common/lxdatagram/decoy_burst_test.go
+new file mode 100644
+index 0000000..90fcef8
+--- /dev/null
++++ b/common/lxdatagram/decoy_burst_test.go
+@@ -0,0 +1,85 @@
++package lxdatagram
++
++import (
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/common/lxsniffguard"
++)
++
++// lx: desync engine — count, length and TTL of the sniff-guard decoys.
++
++func udpPair(t *testing.T) (client net.Conn, server *net.UDPConn) {
++	t.Helper()
++	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { server.Close() })
++	client, err = net.Dial("udp", server.LocalAddr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { client.Close() })
++	return
++}
++
++func drain(server *net.UDPConn) (sizes []int) {
++	buf := make([]byte, 4096)
++	for {
++		server.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
++		n, _, err := server.ReadFromUDP(buf)
++		if err != nil {
++			return
++		}
++		sizes = append(sizes, n)
++	}
++}
++
++func TestWriteDecoysShape(t *testing.T) {
++	client, server := udpPair(t)
++	writeDecoys(client, nil, "test", func(length int) []byte { return sniffDecoyV2Sized(length) },
++		lxsniffguard.Decision{DecoyCount: 3, DecoyLength: 700, DecoyTTL: 2})
++	sizes := drain(server)
++	if len(sizes) != 3 {
++		t.Fatalf("%d datagrams, want 3", len(sizes))
++	}
++	for _, size := range sizes {
++		if size != 700 {
++			t.Fatalf("datagram of %d bytes, want 700", size)
++		}
++	}
++}
++
++// With no shape keys the behaviour is the old one: one datagram of the standard size.
++func TestWriteDecoysDefaults(t *testing.T) {
++	client, server := udpPair(t)
++	writeDecoys(client, nil, "test", func(length int) []byte { return sniffDecoyV2Sized(length) }, lxsniffguard.Decision{})
++	if sizes := drain(server); len(sizes) != 1 || sizes[0] != quicV2Decoy {
++		t.Fatalf("sizes = %v, want [%d]", sizes, quicV2Decoy)
++	}
++	client, server = udpPair(t)
++	writeDecoys(client, nil, "test", func(int) []byte { return sniffDecoy }, lxsniffguard.Decision{DecoyCount: 2, DecoyLength: 900})
++	if sizes := drain(server); len(sizes) != 2 || sizes[0] != 1 {
++		t.Fatalf("first-byte decoy ignores the length: sizes = %v", sizes)
++	}
++}
++
++func TestSniffDecoyV2SizedHeader(t *testing.T) {
++	for _, length := range []int{32, 700, 1200, 1472} {
++		b := sniffDecoyV2Sized(length)
++		if len(b) != length {
++			t.Fatalf("length %d: got %d", length, len(b))
++		}
++		if b[1] != 0x6b || b[4] != 0xcf {
++			t.Fatalf("length %d: not a QUIC v2 header", length)
++		}
++		if declared := int(b[16]&0x3f)<<8 | int(b[17]); declared != length-18 {
++			t.Fatalf("length %d: declared body %d, want %d", length, declared, length-18)
++		}
++	}
++	if len(SniffDecoyV2()) != quicV2Decoy {
++		t.Fatal("SniffDecoyV2 changed its size")
++	}
++}
+diff --git a/common/lxsniffguard/attempt.go b/common/lxsniffguard/attempt.go
+index 05296a6..852ba49 100644
+--- a/common/lxsniffguard/attempt.go
++++ b/common/lxsniffguard/attempt.go
+@@ -19,6 +19,8 @@ type Decision struct {
+ 	Method   string
+ 	Delay    time.Duration
+ 	Override bool
++	// lx: desync engine — decoy shape of a QUIC decision, 0 = the old behaviour
++	DecoyCount, DecoyLength, DecoyTTL int
+ }
+ 
+ // Attempt is one call of the node's dial function inside Node.Dial, or a
+diff --git a/common/lxsniffguard/guard.go b/common/lxsniffguard/guard.go
+index c7023a6..8e5ddce 100644
+--- a/common/lxsniffguard/guard.go
++++ b/common/lxsniffguard/guard.go
+@@ -302,6 +302,7 @@ func (g *Guard) decision(proto Proto, protect bool) Decision {
+ 		section := g.section(proto)
+ 		d.Method = section.Method
+ 		d.Delay = section.Delay
++		d.DecoyCount, d.DecoyLength, d.DecoyTTL = section.DecoyCount, section.DecoyLength, section.DecoyTTL
+ 	}
+ 	return d
+ }
+diff --git a/common/tlsfragment/export_lx.go b/common/tlsfragment/export_lx.go
+new file mode 100644
+index 0000000..f8647b4
+--- /dev/null
++++ b/common/tlsfragment/export_lx.go
+@@ -0,0 +1,14 @@
++package tf
++
++import (
++	"context"
++	"net"
++	"time"
++)
++
++// WriteAndWaitAck is writeAndWaitAck for common/desync (lx: desync engine):
++// write payload and return once the kernel has it acknowledged, so that the
++// next write leaves in a segment of its own.
++func WriteAndWaitAck(ctx context.Context, conn *net.TCPConn, payload []byte, fallbackDelay time.Duration) error {
++	return writeAndWaitAck(ctx, conn, payload, fallbackDelay)
++}
+diff --git a/common/tlsspoof/export_lx.go b/common/tlsspoof/export_lx.go
+new file mode 100644
+index 0000000..d6e0c85
+--- /dev/null
++++ b/common/tlsspoof/export_lx.go
+@@ -0,0 +1,25 @@
++package tlsspoof
++
++import "net"
++
++// lx: desync engine — the raw injector and the fake ClientHello, for
++// common/desync, which decides itself what to do when a platform lacks them
++// (tlsspoof.Conn closes the connection instead).
++
++// Injector sends one raw TCP segment next to the real connection.
++type Injector interface {
++	Inject(payload []byte) error
++	Close() error
++}
++
++// NewInjector opens a raw spoofer for conn with the given corruption method.
++// It fails without privileges (Linux: cap_net_raw and cap_net_admin) and on a
++// platform without support; the caller degrades.
++func NewInjector(conn net.Conn, method Method) (Injector, error) {
++	return newRawSpoofer(conn, method)
++}
++
++// BuildFakeClientHello returns a ClientHello for sni, as tls_spoof sends it.
++func BuildFakeClientHello(sni string) ([]byte, error) {
++	return buildFakeClientHello(sni)
++}
+diff --git a/option/desync.go b/option/desync.go
+new file mode 100644
+index 0000000..2738146
+--- /dev/null
++++ b/option/desync.go
+@@ -0,0 +1,275 @@
++package option
++
++import (
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++
++	"github.com/sagernet/sing-box/schema"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/json"
++)
++
++// lx: desync engine (Brod issue #2) — the `desync` object of the route-options
++// action. It replaces tls_fragment / tls_record_fragment / tls_spoof for one
++// connection with a single, tunable scheme: cut the first TLS flight at chosen
++// points, optionally in a different order, optionally preceded by a fake that
++// the server never accepts. Execution is common/desync; this file is the
++// schema and the validation only, so that a bad value is rejected at config
++// load with the key named, not at the first connection.
++
++const (
++	DesyncFoolingTTL    = "ttl"    // the fake has a TTL that expires between the DPI and the server
++	DesyncFoolingBadSum = "badsum" // the fake has a wrong TCP checksum (raw sockets, root/WinDivert)
++	DesyncFoolingBadSeq = "badseq" // the fake has a sequence number inside the already-acked window (raw sockets)
++	DesyncFoolingMD5Sig = "md5sig" // the fake carries a TCP-MD5 option the server cannot verify (Linux/Android, no root)
++
++	// DesyncDefaultFakeTTL is the TTL of the fake and of the first segment of
++	// disorder when fake_ttl is absent: a typical DPI sits two to five hops
++	// from the client, a server is further than that.
++	DesyncDefaultFakeTTL = 4
++	DesyncDefaultFakeSNI = "www.google.com"
++
++	DesyncMaxPoints  = 16
++	DesyncMaxPauseMS = 5000
++)
++
++// Symbolic cut points. Each may carry an offset: "sni_mid+1", "sni_end-2".
++const (
++	DesyncPointSNIStart = "sni_start" // first byte of the server name
++	DesyncPointSNIMid   = "sni_mid"   // middle of the whole server name
++	DesyncPointSNIEnd   = "sni_end"   // byte after the last byte of the server name
++	DesyncPointMidSLD   = "midsld"    // middle of the second-level label (example in www.example.co.uk)
++	DesyncPointSNIExt   = "sni_ext"   // first byte of the server_name extension (its type field)
++	DesyncPointExtStart = "ext_start" // first byte of the first extension, right after the 2-byte extensions length
++)
++
++var (
++	desyncFoolings     = []string{DesyncFoolingTTL, DesyncFoolingBadSum, DesyncFoolingBadSeq, DesyncFoolingMD5Sig}
++	desyncPointKinds   = []string{DesyncPointSNIStart, DesyncPointSNIMid, DesyncPointSNIEnd, DesyncPointMidSLD, DesyncPointSNIExt, DesyncPointExtStart}
++	desyncFakeSNIRegex = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`)
++)
++
++// DesyncOptions is the `desync` object of a route-options action (lx).
++type DesyncOptions struct {
++	// Split lists the cut points of the first TLS flight (the ClientHello):
++	// a byte offset from the start of the TLS record ("5" or 5), or a
++	// symbolic point, optionally with an offset (see DesyncPoint*). Absent
++	// means ["sni_mid"].
++	Split DesyncPoints `json:"split,omitempty"`
++	// Disorder sends the first segment with a TTL that expires on the way
++	// (fake_ttl) and the rest normally; the kernel retransmits the first
++	// segment with the normal TTL, so the server receives the segments out of
++	// order. The price is about one retransmission timeout (>= 200 ms).
++	Disorder bool `json:"disorder,omitempty"`
++	// Fooling makes the connection start with a fake the server discards.
++	// ttl and md5sig work without privileges on Linux and Android; badsum
++	// and badseq need raw sockets (Linux cap_net_raw+cap_net_admin, Windows
++	// WinDivert). A method the platform lacks degrades, with one log line, to
++	// the next one that works, finally to the plain split.
++	Fooling string `json:"fooling,omitempty" enum:"ttl,badsum,badseq,md5sig"`
++	// FakeTTL is the TTL of the fake (ttl, and the md5sig/badsum/badseq
++	// methods when they fall back to ttl) and of the first segment of
++	// disorder. 0 = 4.
++	FakeTTL uint8 `json:"fake_ttl,omitempty"`
++	// FakeSNI is the name the fake shows to the DPI. Absent = www.google.com.
++	FakeSNI string `json:"fake_sni,omitempty"`
++	// PauseMinMS and PauseMaxMS bound the random pause after each segment but
++	// the last, in milliseconds. Only the minimum set means a fixed pause.
++	PauseMinMS uint16 `json:"pause_min_ms,omitempty"`
++	PauseMaxMS uint16 `json:"pause_max_ms,omitempty"`
++}
++
++// DesyncPoint is a parsed cut point: a symbolic Kind (empty for an absolute
++// one) and an Offset (the absolute position, or the shift from the symbol).
++type DesyncPoint struct {
++	Kind   string
++	Offset int
++}
++
++func (p DesyncPoint) String() string {
++	if p.Kind == "" {
++		return strconv.Itoa(p.Offset)
++	}
++	switch {
++	case p.Offset > 0:
++		return p.Kind + "+" + strconv.Itoa(p.Offset)
++	case p.Offset < 0:
++		return p.Kind + strconv.Itoa(p.Offset)
++	}
++	return p.Kind
++}
++
++// ParseDesyncPoint parses "5", "sni_mid", "midsld+1", "sni_end-2".
++func ParseDesyncPoint(s string) (DesyncPoint, error) {
++	s = strings.TrimSpace(s)
++	if s == "" {
++		return DesyncPoint{}, E.New("empty cut point")
++	}
++	if s[0] >= '0' && s[0] <= '9' {
++		n, err := strconv.Atoi(s)
++		if err != nil || n < 1 || n > 65535 {
++			return DesyncPoint{}, E.New("cut point ", strconv.Quote(s), ": an absolute offset must be an integer from 1 to 65535")
++		}
++		return DesyncPoint{Offset: n}, nil
++	}
++	name, rest := s, ""
++	if i := strings.IndexAny(s, "+-"); i >= 0 {
++		name, rest = s[:i], s[i:]
++	}
++	if !slices.Contains(desyncPointKinds, name) {
++		return DesyncPoint{}, E.New("cut point ", strconv.Quote(s), ": unknown point ", strconv.Quote(name), "; use a number or one of ", strings.Join(desyncPointKinds, ", "))
++	}
++	point := DesyncPoint{Kind: name}
++	if rest != "" {
++		n, err := strconv.Atoi(rest)
++		if err != nil || n < -1024 || n > 1024 {
++			return DesyncPoint{}, E.New("cut point ", strconv.Quote(s), ": the offset after the name must be an integer from -1024 to 1024")
++		}
++		point.Offset = n
++	}
++	return point, nil
++}
++
++// DesyncPoints is the split list: a JSON array whose items are numbers or
++// strings, so that both [5, "sni_mid"] and ["5", "sni_mid"] are accepted.
++type DesyncPoints []string
++
++func (p *DesyncPoints) UnmarshalJSON(content []byte) error {
++	var raw []json.RawMessage
++	if err := json.Unmarshal(content, &raw); err != nil {
++		return E.New("desync.split must be a list of cut points")
++	}
++	points := make(DesyncPoints, 0, len(raw))
++	for _, item := range raw {
++		var s string
++		if err := json.Unmarshal(item, &s); err != nil {
++			var n int
++			if err = json.Unmarshal(item, &n); err != nil {
++				return E.New("desync.split: items must be numbers or strings, got ", string(item))
++			}
++			s = strconv.Itoa(n)
++		}
++		points = append(points, s)
++	}
++	*p = points
++	return nil
++}
++
++func (p DesyncPoints) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
++	return builder.Define("DesyncPoints", func() (*schema.Node, error) {
++		return &schema.Node{Type: "array", Items: schema.AnyOf(schema.StringNode(), schema.IntegerNode())}, nil
++	})
++}
++
++// Parsed returns the split points; an absent list is ["sni_mid"].
++func (o *DesyncOptions) Parsed() ([]DesyncPoint, error) {
++	if len(o.Split) == 0 {
++		return []DesyncPoint{{Kind: DesyncPointSNIMid}}, nil
++	}
++	points := make([]DesyncPoint, 0, len(o.Split))
++	for _, s := range o.Split {
++		point, err := ParseDesyncPoint(s)
++		if err != nil {
++			return nil, E.Cause(err, "desync.split")
++		}
++		points = append(points, point)
++	}
++	return points, nil
++}
++
++// EffectiveFakeTTL is fake_ttl with its default.
++func (o *DesyncOptions) EffectiveFakeTTL() int {
++	if o.FakeTTL == 0 {
++		return DesyncDefaultFakeTTL
++	}
++	return int(o.FakeTTL)
++}
++
++// EffectiveFakeSNI is fake_sni with its default.
++func (o *DesyncOptions) EffectiveFakeSNI() string {
++	if o.FakeSNI == "" {
++		return DesyncDefaultFakeSNI
++	}
++	return o.FakeSNI
++}
++
++// PauseRangeMS returns the pause bounds with the "only min" form resolved.
++func (o *DesyncOptions) PauseRangeMS() (minMS, maxMS int) {
++	minMS, maxMS = int(o.PauseMinMS), int(o.PauseMaxMS)
++	if maxMS < minMS {
++		maxMS = minMS
++	}
++	return
++}
++
++// Validate checks the object in itself; the exclusion against tls_fragment,
++// tls_record_fragment and tls_spoof is the caller's (it sees the siblings).
++func (o *DesyncOptions) Validate() error {
++	if o == nil {
++		return nil
++	}
++	if len(o.Split) == 0 && !o.Disorder && o.Fooling == "" && o.FakeTTL == 0 && o.FakeSNI == "" && o.PauseMinMS == 0 && o.PauseMaxMS == 0 {
++		return E.New("empty `desync`: set `split`, `disorder`, `fooling` or a pause, or drop the object")
++	}
++	if len(o.Split) > DesyncMaxPoints {
++		return E.New("`desync.split`: at most ", DesyncMaxPoints, " cut points")
++	}
++	if _, err := o.Parsed(); err != nil {
++		return err
++	}
++	if o.Fooling != "" && !slices.Contains(desyncFoolings, o.Fooling) {
++		return E.New("`desync.fooling` must be one of ", strings.Join(desyncFoolings, ", "), ", got ", strconv.Quote(o.Fooling))
++	}
++	if o.FakeTTL != 0 && o.Fooling == "" && !o.Disorder {
++		return E.New("`desync.fake_ttl` needs `fooling` or `disorder`")
++	}
++	if o.FakeSNI != "" {
++		if o.Fooling == "" {
++			return E.New("`desync.fake_sni` needs `fooling`")
++		}
++		if len(o.FakeSNI) > 253 || !desyncFakeSNIRegex.MatchString(o.FakeSNI) {
++			return E.New("`desync.fake_sni` must be a host name like www.example.com, got ", strconv.Quote(o.FakeSNI))
++		}
++	}
++	if o.PauseMaxMS != 0 && o.PauseMaxMS < o.PauseMinMS {
++		return E.New("`desync.pause_max_ms` (", o.PauseMaxMS, ") is below `pause_min_ms` (", o.PauseMinMS, ")")
++	}
++	if o.PauseMinMS > DesyncMaxPauseMS || o.PauseMaxMS > DesyncMaxPauseMS {
++		return E.New("`desync` pauses are limited to ", DesyncMaxPauseMS, " ms")
++	}
++	return nil
++}
++
++const (
++	LXSniffGuardMaxDecoys     = 8
++	LXSniffGuardMinDecoyBytes = 32   // the QUIC v2 long header takes 18 bytes; the rest is the random body
++	LXSniffGuardMaxDecoyBytes = 1472 // the largest UDP payload that fits a 1500-byte MTU over IPv4
++)
++
++// validateDecoy checks the decoy shape keys of lx.sniff_guard.quic.
++func (o *LXSniffGuardQUICOptions) validateDecoy() error {
++	const key = "lx.sniff_guard.quic"
++	isDecoy := o.Method == LXSniffGuardQUICDecoy || o.Method == LXSniffGuardQUICDecoyV2
++	if o.DecoyCount != 0 {
++		if !isDecoy {
++			return E.New(key, ".decoy_count needs method ", LXSniffGuardQUICDecoy, " or ", LXSniffGuardQUICDecoyV2)
++		}
++		if o.DecoyCount > LXSniffGuardMaxDecoys {
++			return E.New(key, ".decoy_count must be 1..", LXSniffGuardMaxDecoys)
++		}
++	}
++	if o.DecoyTTL != 0 && !isDecoy {
++		return E.New(key, ".decoy_ttl needs method ", LXSniffGuardQUICDecoy, " or ", LXSniffGuardQUICDecoyV2)
++	}
++	if o.DecoyLength != 0 {
++		if o.Method != LXSniffGuardQUICDecoyV2 {
++			return E.New(key, ".decoy_length needs method ", LXSniffGuardQUICDecoyV2)
++		}
++		if o.DecoyLength < LXSniffGuardMinDecoyBytes || o.DecoyLength > LXSniffGuardMaxDecoyBytes {
++			return E.New(key, ".decoy_length must be ", LXSniffGuardMinDecoyBytes, "..", LXSniffGuardMaxDecoyBytes)
++		}
++	}
++	return nil
++}
+diff --git a/option/desync_test.go b/option/desync_test.go
+new file mode 100644
+index 0000000..ac4c2a1
+--- /dev/null
++++ b/option/desync_test.go
+@@ -0,0 +1,133 @@
++package option
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/sagernet/sing/common/json"
++)
++
++// lx: desync engine — the `desync` object of route-options and the decoy shape keys of lx.sniff_guard.quic.
++
++func parseRouteOptions(t *testing.T, content string) (RouteOptionsActionOptions, error) {
++	t.Helper()
++	var options RouteOptionsActionOptions
++	err := json.Unmarshal([]byte(content), &options)
++	return options, err
++}
++
++func TestDesyncAccepts(t *testing.T) {
++	t.Parallel()
++	for name, content := range map[string]string{
++		"minimal":      `{"desync":{"split":["sni_mid"]}}`,
++		"numbers":      `{"desync":{"split":[5,"midsld+1","sni_end-2","ext_start"]}}`,
++		"disorder":     `{"desync":{"disorder":true,"fake_ttl":3}}`,
++		"fooling ttl":  `{"desync":{"fooling":"ttl","fake_ttl":4,"fake_sni":"www.google.com","split":["sni_start"]}}`,
++		"md5sig":       `{"desync":{"fooling":"md5sig"}}`,
++		"badsum":       `{"desync":{"fooling":"badsum","split":["2","sni_mid"],"pause_min_ms":5,"pause_max_ms":40}}`,
++		"fixed pause":  `{"desync":{"split":["3"],"pause_min_ms":20}}`,
++		"with sibling": `{"override_port":443,"desync":{"split":["3"]}}`,
++	} {
++		if _, err := parseRouteOptions(t, content); err != nil {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++}
++
++func TestDesyncRejects(t *testing.T) {
++	t.Parallel()
++	many := `"1"` + strings.Repeat(`,"2"`, DesyncMaxPoints)
++	for content, want := range map[string]string{
++		`{"desync":{}}`:                                           "empty `desync`",
++		`{"desync":{"split":"sni_mid"}}`:                          "list of cut points",
++		`{"desync":{"split":[true]}}`:                             "numbers or strings",
++		`{"desync":{"split":["0"]}}`:                              "1 to 65535",
++		`{"desync":{"split":["70000"]}}`:                          "1 to 65535",
++		`{"desync":{"split":["sni_middle"]}}`:                     "unknown point",
++		`{"desync":{"split":["sni_mid+x"]}}`:                      "offset after the name",
++		`{"desync":{"split":["sni_mid+99999"]}}`:                  "offset after the name",
++		`{"desync":{"split":[` + many + `]}}`:                     "at most",
++		`{"desync":{"fooling":"ttl2"}}`:                           "`desync.fooling` must be one of",
++		`{"desync":{"fake_ttl":3}}`:                               "fake_ttl` needs",
++		`{"desync":{"fake_sni":"x.com","split":["3"]}}`:           "fake_sni` needs `fooling`",
++		`{"desync":{"fooling":"ttl","fake_sni":"not a host"}}`:    "host name",
++		`{"desync":{"pause_min_ms":50,"pause_max_ms":10}}`:        "below",
++		`{"desync":{"pause_max_ms":6000}}`:                        "limited",
++		`{"tls_fragment":true,"desync":{"split":["3"]}}`:          "replaces",
++		`{"tls_record_fragment":true,"desync":{"split":["3"]}}`:   "replaces",
++		`{"tls_spoof":"www.google.com","desync":{"split":["3"]}}`: "replaces",
++		`{"desync":{"split":["3"],"unknown_field":1}}`:            "",
++	} {
++		_, err := parseRouteOptions(t, content)
++		if err == nil && want == "" {
++			continue // unknown fields are the loader's business (strict mode), not this object's
++		}
++		if err == nil || !strings.Contains(err.Error(), want) {
++			t.Errorf("%s: error %v, want %q", content, err, want)
++		}
++	}
++}
++
++func TestDesyncPointRoundTrip(t *testing.T) {
++	t.Parallel()
++	for in, out := range map[string]string{"5": "5", "sni_mid": "sni_mid", "midsld+1": "midsld+1", "sni_end-2": "sni_end-2", " sni_start ": "sni_start", "sni_end+0": "sni_end"} {
++		point, err := ParseDesyncPoint(in)
++		if err != nil {
++			t.Fatalf("%q: %v", in, err)
++		}
++		if point.String() != out {
++			t.Errorf("%q -> %q, want %q", in, point.String(), out)
++		}
++	}
++}
++
++func TestDesyncDefaults(t *testing.T) {
++	t.Parallel()
++	options := &DesyncOptions{Disorder: true}
++	points, err := options.Parsed()
++	if err != nil || len(points) != 1 || points[0].Kind != DesyncPointSNIMid {
++		t.Fatalf("default split = %v, %v", points, err)
++	}
++	if options.EffectiveFakeTTL() != DesyncDefaultFakeTTL || options.EffectiveFakeSNI() != DesyncDefaultFakeSNI {
++		t.Fatal("defaults")
++	}
++	options.PauseMinMS = 30
++	if minMS, maxMS := options.PauseRangeMS(); minMS != 30 || maxMS != 30 {
++		t.Fatalf("pause range = %d..%d", minMS, maxMS)
++	}
++}
++
++func TestLXSniffGuardDecoyShape(t *testing.T) {
++	t.Parallel()
++	_, resolved := mustResolveLX(t, `{"lx":{"sniff_guard":{"quic":{"method":"decoy_quic_v2","decoy_count":3,"decoy_length":900,"decoy_ttl":2}}}}`)
++	quic := resolved.SniffGuard.QUIC
++	if quic.DecoyCount != 3 || quic.DecoyLength != 900 || quic.DecoyTTL != 2 {
++		t.Fatalf("resolved decoy shape = %+v", quic)
++	}
++	_, resolved = mustResolveLX(t, `{"lx":{"sniff_guard":{"quic":{"method":"decoy_quic_v2"}}}}`)
++	if quic = resolved.SniffGuard.QUIC; quic.DecoyCount != 0 || quic.DecoyLength != 0 || quic.DecoyTTL != 0 {
++		t.Fatalf("absent keys must stay zero (the old behaviour): %+v", quic)
++	}
++	for content, want := range map[string]string{
++		`{"quic":{"method":"decoy_quic_v2","decoy_count":9}}`:       "decoy_count must be",
++		`{"quic":{"method":"decoy_quic_v2","decoy_length":20}}`:     "decoy_length must be",
++		`{"quic":{"method":"decoy_quic_v2","decoy_length":2000}}`:   "decoy_length must be",
++		`{"quic":{"method":"decoy_first_byte","decoy_length":100}}`: "decoy_length needs method decoy_quic_v2",
++		`{"quic":{"method":"delay","decoy_count":2}}`:               "decoy_count needs method",
++		`{"quic":{"method":"delay","decoy_ttl":2}}`:                 "decoy_ttl needs method",
++		`{"quic":{"method":"decoy_first_byte","decoy_ttl":2}}`:      "",
++		`{"quic":{"method":"decoy_first_byte","decoy_count":2}}`:    "",
++	} {
++		var options LXSniffGuardOptions
++		err := json.Unmarshal([]byte(content), &options)
++		if want == "" {
++			if err != nil {
++				t.Errorf("%s: %v", content, err)
++			}
++			continue
++		}
++		if err == nil || !strings.Contains(err.Error(), want) {
++			t.Errorf("%s: error %v, want %q", content, err, want)
++		}
++	}
++}
+diff --git a/option/lx_sniff_guard.go b/option/lx_sniff_guard.go
+index d7cc544..2d2df4b 100644
+--- a/option/lx_sniff_guard.go
++++ b/option/lx_sniff_guard.go
+@@ -92,10 +92,16 @@ type LXSniffGuardTLSOptions struct {
+ 
+ // LXSniffGuardQUICOptions is lx.sniff_guard.quic.
+ type LXSniffGuardQUICOptions struct {
+-	Method     string                  `json:"method,omitempty" enum:"decoy_first_byte,delay,off"`
++	Method     string                  `json:"method,omitempty" enum:"decoy_first_byte,decoy_quic_v2,delay,off"`
+ 	Delay      *badoption.Duration     `json:"delay,omitempty"`
+ 	Persist    bool                    `json:"persist,omitempty"`
+ 	DetourType LXSniffGuardDetourTypes `json:"detour_type,omitempty"`
++	// lx: desync engine — shape of the decoy datagrams (both decoy methods
++	// take count and ttl, decoy_quic_v2 also the length). 0 = the old
++	// behaviour: one datagram, 1200 bytes for v2, the default TTL.
++	DecoyCount  uint8  `json:"decoy_count,omitempty"`
++	DecoyLength uint16 `json:"decoy_length,omitempty"`
++	DecoyTTL    uint8  `json:"decoy_ttl,omitempty"`
+ }
+ 
+ // LXSniffGuardDetourTypes maps a carrier type (or "*") to its start state:
+@@ -297,6 +303,9 @@ func (o LXSniffGuardOptions) validate() error {
+ 		if err := validateLXSniffGuardSection("lx.sniff_guard.quic", lxSniffGuardQUICMethods, o.QUIC.Method, o.QUIC.Delay, o.QUIC.DetourType); err != nil {
+ 			return err
+ 		}
++		if err := o.QUIC.validateDecoy(); err != nil {
++			return err
++		}
+ 	}
+ 	return nil
+ }
+@@ -386,6 +395,8 @@ type LXSniffGuardSectionResolved struct {
+ 	Method  string        // "" = off
+ 	Delay   time.Duration // 300ms when the key is absent
+ 	Persist bool
++	// lx: desync engine — decoy shape of the quic section, 0 = the old behaviour.
++	DecoyCount, DecoyLength, DecoyTTL int
+ 	// DetourTypes is the effective map: the default (direct, ssh, socks =
+ 	// clean; "*" = suspect), the block map over it, the section map on top.
+ 	DetourTypes map[string]string
+@@ -448,6 +459,7 @@ func resolveLXSniffGuard(o *LXSniffGuardOptions) LXSniffGuardResolved {
+ 	}
+ 	if o.quicEnabled() {
+ 		resolved.QUIC = resolveLXSniffGuardSection(o.QUIC.Method, o.QUIC.Delay, o.QUIC.Persist, o.DetourType, o.QUIC.DetourType)
++		resolved.QUIC.DecoyCount, resolved.QUIC.DecoyLength, resolved.QUIC.DecoyTTL = int(o.QUIC.DecoyCount), int(o.QUIC.DecoyLength), int(o.QUIC.DecoyTTL)
+ 	}
+ 	return resolved
+ }
+diff --git a/option/rule_action.go b/option/rule_action.go
+index 33ddd2b..fa43dd1 100644
+--- a/option/rule_action.go
++++ b/option/rule_action.go
+@@ -178,6 +178,8 @@ type RawRouteOptionsActionOptions struct {
+ 	TLSRecordFragment        bool               `json:"tls_record_fragment,omitempty"`
+ 	TLSSpoof                 string             `json:"tls_spoof,omitempty"`
+ 	TLSSpoofMethod           string             `json:"tls_spoof_method,omitempty" enum:"wrong-sequence,wrong-checksum,wrong-ack,wrong-md5,wrong-timestamp"`
++	// lx: desync engine; a pointer keeps the struct comparable (see UnmarshalJSON)
++	Desync *DesyncOptions `json:"desync,omitempty"`
+ }
+ 
+ type RouteOptionsActionOptions RawRouteOptionsActionOptions
+@@ -193,6 +195,14 @@ func (r *RouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
+ 	if r.TLSFragment && r.TLSRecordFragment {
+ 		return E.New("`tls_fragment` and `tls_record_fragment` are mutually exclusive")
+ 	}
++	if r.Desync != nil {
++		if err = r.Desync.Validate(); err != nil {
++			return err
++		}
++		if r.TLSFragment || r.TLSRecordFragment || r.TLSSpoof != "" {
++			return E.New("`desync` replaces `tls_fragment`, `tls_record_fragment` and `tls_spoof`; set either `desync` or those")
++		}
++	}
+ 	return nil
+ }
+ 
+diff --git a/route/conn.go b/route/conn.go
+index 882ec10..773da25 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -13,6 +13,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/desync"
+ 	"github.com/sagernet/sing-box/common/dialer"
+ 	"github.com/sagernet/sing-box/common/sniff"
+ 	"github.com/sagernet/sing-box/common/tlsfragment"
+@@ -137,10 +138,14 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
+ 		m.logger.ErrorContext(ctx, err)
+ 		return
+ 	}
+-	if metadata.TLSFragment || metadata.TLSRecordFragment {
++	if metadata.Desync != nil {
++		// lx: desync engine; wins over the three below when rules of one connection set both
++		remoteConn = desync.NewConn(remoteConn, ctx, metadata.Desync, m.logger)
++	}
++	if (metadata.TLSFragment || metadata.TLSRecordFragment) && metadata.Desync == nil {
+ 		remoteConn = tf.NewConn(remoteConn, ctx, metadata.TLSFragment, metadata.TLSRecordFragment, metadata.TLSFragmentFallbackDelay)
+ 	}
+-	if metadata.TLSSpoof != "" {
++	if metadata.TLSSpoof != "" && metadata.Desync == nil {
+ 		spoofConn, spoofErr := tlsspoof.NewConn(remoteConn, metadata.TLSSpoofMethod, metadata.TLSSpoof)
+ 		if spoofErr != nil {
+ 			spoofErr = E.Cause(spoofErr, "tls_spoof setup")
+diff --git a/route/route.go b/route/route.go
+index 2edc308..aec50b5 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -710,6 +710,9 @@ match:
+ 				metadata.TLSSpoof = routeOptions.TLSSpoof
+ 				metadata.TLSSpoofMethod = routeOptions.TLSSpoofMethod
+ 			}
++			if routeOptions.Desync != nil {
++				metadata.Desync = routeOptions.Desync
++			}
+ 		}
+ 		switch action := currentRule.Action().(type) {
+ 		case *R.RuleActionSniff:
+diff --git a/route/rule/rule_action.go b/route/rule/rule_action.go
+index 0b81af5..5ab6163 100644
+--- a/route/rule/rule_action.go
++++ b/route/rule/rule_action.go
+@@ -27,6 +27,17 @@ func newRuleActionRouteOptions(options option.RawRouteOptionsActionOptions) (Rul
+ 	if err != nil {
+ 		return RuleActionRouteOptions{}, err
+ 	}
++	var desyncOptions *option.DesyncOptions
++	if options.Desync != nil {
++		if err = options.Desync.Validate(); err != nil {
++			return RuleActionRouteOptions{}, err
++		}
++		if options.TLSFragment || options.TLSRecordFragment || options.TLSSpoof != "" {
++			return RuleActionRouteOptions{}, E.New("`desync` replaces `tls_fragment`, `tls_record_fragment` and `tls_spoof`; set either `desync` or those")
++		}
++		copied := *options.Desync
++		desyncOptions = &copied
++	}
+ 	return RuleActionRouteOptions{
+ 		OverrideAddress:           M.ParseSocksaddrHostPort(options.OverrideAddress, 0),
+ 		OverridePort:              options.OverridePort,
+@@ -40,6 +51,7 @@ func newRuleActionRouteOptions(options option.RawRouteOptionsActionOptions) (Rul
+ 		TLSRecordFragment:         options.TLSRecordFragment,
+ 		TLSSpoof:                  spoof,
+ 		TLSSpoofMethod:            spoofMethod,
++		Desync:                    desyncOptions,
+ 	}, nil
+ }
+ 
+@@ -213,6 +225,7 @@ type RuleActionRouteOptions struct {
+ 	TLSRecordFragment         bool
+ 	TLSSpoof                  string
+ 	TLSSpoofMethod            tlsspoof.Method
++	Desync                    *option.DesyncOptions // lx: desync engine
+ }
+ 
+ func (r *RuleActionRouteOptions) Type() string {
+@@ -265,6 +278,9 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
+ 		descriptions = append(descriptions, F.ToString("tls-spoof=", r.TLSSpoof))
+ 		descriptions = append(descriptions, F.ToString("tls-spoof-method=", r.TLSSpoofMethod.String()))
+ 	}
++	if r.Desync != nil {
++		descriptions = append(descriptions, "desync")
++	}
+ 	return descriptions
+ }
+ 

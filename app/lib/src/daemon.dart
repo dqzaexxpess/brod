@@ -107,7 +107,7 @@ class DaemonRunner {
       try {
         const chunk = 16 * 1024;
         raf.setPositionSync(len > chunk ? len - chunk : 0);
-        return tailLines(String.fromCharCodes(raf.readSync(len > chunk ? chunk : len)), n);
+        return tailLines(decodeLogChunk(raf.readSync(len > chunk ? chunk : len)), n);
       } finally {
         raf.closeSync();
       }
@@ -118,6 +118,26 @@ class DaemonRunner {
 
   /// Windows: заново запустить задачу планировщика, когда демон умер (падение, отключение питания). Не Windows или задачи нет — false.
   Future<bool> restartService() => _startWindowsTask();
+
+  /// Разбор вывода `sc query`: служба остановлена штатно (STOPPED и WIN32_EXIT_CODE 0 — так выглядит «Stop-Service» / «Остановить» в оснастке)
+  /// или упала (STOPPED с ненулевым кодом, например 1067 «процесс завершён непредвиденно»). Пусто или другое состояние — false.
+  static bool parseStoppedCleanly(String scQuery) {
+    if (!scQuery.contains('STOPPED')) return false;
+    final m = RegExp(r'WIN32_EXIT_CODE\s*:\s*(\d+)').firstMatch(scQuery);
+    return m != null && m.group(1) == '0';
+  }
+
+  /// Windows: служба Brod остановлена намеренно (администратор, «Службы»). Тогда приложение не должно само её поднимать: оно спросит.
+  /// Падение демона (ненулевой код выхода), отсутствие службы и любая ошибка опроса — false: прежний автоподъём.
+  Future<bool> serviceStoppedCleanly() async {
+    if (!Platform.isWindows) return false;
+    try {
+      final q = await Process.run('sc.exe', ['query', windowsService]);
+      return q.exitCode == 0 && parseStoppedCleanly('${q.stdout}');
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// Windows: демону для туннеля нужны права администратора, а приложение работает без них, поэтому демон держит служба «Brod»
   /// (запускается вместе с системой от LocalSystem; установщик разрешает обычным пользователям её запуск и остановку). Если службы нет

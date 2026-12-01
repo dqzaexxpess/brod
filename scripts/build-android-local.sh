@@ -3,7 +3,13 @@
 #   scripts/build-android-local.sh setup   — один раз: Android SDK/NDK, gomobile, зеркало Maven для Gradle
 #   scripts/build-android-local.sh build   — ядро и APK → app/build/app/outputs/flutter-apk/app-release.apk
 #   scripts/build-android-local.sh aar     — только ядро;  apk — только приложение (ядро уже собрано)
-# Зачем: dl.google.com и Google Maven недоступны из некоторых сетей (404), а CI доступен не всегда. Допустимые источники:
+#   scripts/build-android-local.sh tv      — сборка для Android TV (пульт): тот же код, подпись и applicationId, но с флагом BROD_TV=true (интерфейс под
+#                                            пульт всегда, даже если система не назвалась ТВ); результат — app/build/app/outputs/flutter-apk/brod-<версия>-android-tv-arm64.apk
+#   scripts/build-android-local.sh tv-apk  — то же без пересборки ядра (AAR должен быть собран версией с androidcore.SetTVBuild, иначе Kotlin не соберётся)
+#   scripts/build-android-local.sh tv-beta — то же без пересборки ядра, с меткой BETA (имя файла brod-<версия>-beta-android-tv-arm64.apk, «Brod · BETA» на главном, «ТВ BETA» в строке версии)
+#   ТВ-сборка обновляется только из отдельного манифеста releases-tv.json по ключу android-tv-arm64 (BROD_TV=1 → ресурс brod_tv → Androidcore.setTVBuild);
+#   телефонная сборка этот файл не читает. В релиз ТВ-файл не входит, пока его не включат флагом (docs/OTA-RELEASES.md, «ТВ-сборка»).
+# Зачем: dl.google.com и Google Maven недоступны из сети владельца (404), а CI доступен не всегда. Источники, одобренные владельцем 2026-11-10:
 #   Android SDK/NDK — зеркало mirrors.cloud.tencent.com/AndroidSDK (SHA-256 из официального dl.google.com, сверены 2026-11-15, зеркало их не удостоверяет);
 #   Google Maven — maven.aliyun.com/repository/google (только для этой сборки: отдельный GRADLE_USER_HOME); Flutter — flutter-io.cn (scripts/flutterw.sh).
 # Это сторонние зеркала: код плагина Gradle исполняется при сборке, а APK подписывается постоянным ключом. Нужен JDK 17 с javac.
@@ -66,13 +72,25 @@ aar() {
     brod/androidcore github.com/sagernet/sing-box/experimental/libbox
 }
 
-apk() {
+apk() { # дополнительные аргументы flutter build — после имени (для tv: --dart-define=BROD_TV=true)
+  # признак ТВ-сборки для Gradle (resValue brod_tv): задаёт только tv(); чужое значение из окружения телефонную сборку не портит
+  if [ "${TV_BUILD:-}" = 1 ]; then export BROD_TV=1; else unset BROD_TV; fi
   export BROD_KEYSTORE=$HOME/.config/brod/android-release.jks
   [ -f "$BROD_KEYSTORE" ] || { echo "нет ключа подписи $BROD_KEYSTORE"; exit 1; }
   BROD_KS_PASS="$(cat "$HOME/.config/brod/android-release.pass")"; export BROD_KS_PASS
-  (cd app && ../scripts/flutterw.sh build apk --release --target-platform android-arm64)
+  (cd app && ../scripts/flutterw.sh build apk --release --target-platform android-arm64 "$@")
   scripts/verify-flutter-engine.sh app/build/app/outputs/flutter-apk/app-release.apk # движок сверен с официальным хранилищем
   echo "APK: $ROOT/app/build/app/outputs/flutter-apk/app-release.apk"
+}
+
+tv() { # BETA=1: бета-сборка (метка в приложении и в имени файла)
+  local beta=() tag=
+  if [ "${BETA:-}" = 1 ]; then beta=(--dart-define=BROD_BETA=true); tag=-beta; fi
+  TV_BUILD=1 apk --dart-define=BROD_TV=true "${beta[@]}"
+  local ver out=app/build/app/outputs/flutter-apk
+  ver=$(sed -n 's/^version: *\([0-9][0-9.]*\).*/\1/p' app/pubspec.yaml | head -1)
+  cp "$out/app-release.apk" "$out/brod-$ver$tag-android-tv-arm64.apk"
+  echo "APK для ТВ: $ROOT/$out/brod-$ver$tag-android-tv-arm64.apk"
 }
 
 case "${1:-build}" in
@@ -80,5 +98,8 @@ case "${1:-build}" in
   aar) aar ;;
   apk) apk ;;
   build) aar; apk ;;
-  *) echo "использование: $0 setup|build|aar|apk"; exit 2 ;;
+  tv) aar; tv ;;
+  tv-apk) tv ;;
+  tv-beta) BETA=1 tv ;;
+  *) echo "использование: $0 setup|build|aar|apk|tv|tv-apk|tv-beta"; exit 2 ;;
 esac

@@ -37,12 +37,12 @@ Color? parseHexColor(String text) {
 
 /// Настройки самого приложения (окно, трей, оформление): хранятся рядом с остальными конфигами пользователя, не в демоне.
 class Prefs extends ChangeNotifier {
-  Prefs({this.closeToTray = true, this.startHidden = false, this.themeMode = 'system', this.accent = 0, this.customAccent, this.textScale = 1.0, this.amoled = false, this.compact = false, this.groupByCountry = true, this.welcomeDone = false, this.clipboardImport = true, this.file});
+  Prefs({this.closeToTray = true, this.startHidden = false, this.themeMode = 'system', this.accent = 0, this.customAccent, this.textScale = 1.0, this.amoled = false, this.compact = false, this.groupByCountry = true, this.welcomeDone = false, this.clipboardImport = true, this.lastVersion = '', this.showWhatsNew = true, this.notesVersion = '', this.notesText = '', this.file});
 
   bool closeToTray; // крестик сворачивает в трей (иначе — выход)
   bool startHidden; // запускаться свёрнутым в трей
   String themeMode; // system | light | dark
-  int accent; // индекс в accentPalette; -1 — свой цвет (customAccent)
+  int accent; // индекс в accentPalette; -1 — свой цвет (customAccent); -2 — цвета системы (Android 12+, см. [systemAccentChoice])
   int? customAccent; // свой акцентный цвет, ARGB
   double textScale; // множитель размера текста
   bool amoled; // чисто чёрный фон в тёмной теме
@@ -50,11 +50,27 @@ class Prefs extends ChangeNotifier {
   bool groupByCountry; // группировать список узлов по странам
   bool welcomeDone; // мастер первого запуска пройден или пропущен
   bool clipboardImport; // Android: при возврате в приложение предлагать добавить ссылку на узел из буфера обмена
+  String lastVersion; // версия, на которой приложение запускалось в прошлый раз ('' — первый запуск)
+  bool showWhatsNew; // после обновления один раз показывать «Что нового»
+  String notesVersion; // версия, для которой сохранены заметки релиза (взяты из ответа демона, пока обновление было только доступно)
+  String notesText;
+  int? systemSeed; // ARGB акцента системы (Material You): узнаёт Android при запуске, нигде не хранится; null — система не даёт
+  List<String> clipSeen = []; // отпечатки ссылок из буфера, о которых уже спрашивали (последние 50): после перезапуска приложения не спрашиваем снова
   Set<String> collapsed = {}; // свёрнутые группы списка узлов (код страны, '#own', '#none')
   Rect? windowBounds; // положение и размер окна, чтобы открываться там же, где закрыли
   final File? file;
 
-  Color get accentColor => accent < 0 && customAccent != null ? Color(customAccent!) : Color(accentPalette[accent.clamp(0, accentPalette.length - 1)].$2);
+  /// Значение accent для «Цвета системы».
+  static const systemAccentChoice = -2;
+
+  /// Задаёт акцент системы (слушателей будит: от него зависит и плитка выбора в настройках).
+  void setSystemSeed(int? v) {
+    if (systemSeed == v) return;
+    systemSeed = v;
+    notifyListeners();
+  }
+
+  Color get accentColor => accent == systemAccentChoice && systemSeed != null ? Color(systemSeed!) : accent < 0 && customAccent != null ? Color(customAccent!) : Color(accentPalette[accent.clamp(0, accentPalette.length - 1)].$2);
 
   static File defaultFile() {
     final f = File(appConfigFilePath(Platform.environment, windows: Platform.isWindows));
@@ -80,7 +96,9 @@ class Prefs extends ChangeNotifier {
         closeToTray: j['close_to_tray'] != false,
         startHidden: j['start_hidden'] == true,
         themeMode: tm == 'light' || tm == 'dark' ? tm as String : 'system',
-        accent: ((j['accent'] as num?)?.toInt() ?? 0) < 0 && j['custom_accent'] is num ? -1 : ((j['accent'] as num?)?.toInt() ?? 0).clamp(0, accentPalette.length - 1),
+        accent: (j['accent'] as num?)?.toInt() == systemAccentChoice
+            ? systemAccentChoice
+            : ((j['accent'] as num?)?.toInt() ?? 0) < 0 && j['custom_accent'] is num ? -1 : ((j['accent'] as num?)?.toInt() ?? 0).clamp(0, accentPalette.length - 1),
         customAccent: (j['custom_accent'] as num?)?.toInt(),
         textScale: ((j['text_scale'] as num?)?.toDouble() ?? 1.0).clamp(0.8, 1.4).toDouble(),
         amoled: j['amoled'] == true,
@@ -88,8 +106,13 @@ class Prefs extends ChangeNotifier {
         groupByCountry: j['group_by_country'] != false,
         welcomeDone: j['welcome_done'] == true,
         clipboardImport: j['clipboard_import'] != false,
+        lastVersion: (j['last_version'] as String?) ?? '',
+        showWhatsNew: j['show_whats_new'] != false,
+        notesVersion: (j['notes_version'] as String?) ?? '',
+        notesText: (j['notes_text'] as String?) ?? '',
         file: f,
       )
+        ..clipSeen = [for (final k in (j['clip_seen'] as List?) ?? const []) k.toString()]
         ..collapsed = {for (final k in (j['collapsed_groups'] as List?) ?? const []) k.toString()}
         ..windowBounds = boundsFromJson(j['window']);
     } catch (_) {
@@ -97,7 +120,7 @@ class Prefs extends ChangeNotifier {
     }
   }
 
-  void update({bool? closeToTray, bool? startHidden, String? themeMode, int? accent, int? customAccent, double? textScale, bool? amoled, bool? compact, bool? groupByCountry, bool? welcomeDone, bool? clipboardImport}) {
+  void update({bool? closeToTray, bool? startHidden, String? themeMode, int? accent, int? customAccent, double? textScale, bool? amoled, bool? compact, bool? groupByCountry, bool? welcomeDone, bool? clipboardImport, String? lastVersion, bool? showWhatsNew}) {
     this.closeToTray = closeToTray ?? this.closeToTray;
     this.startHidden = startHidden ?? this.startHidden;
     this.themeMode = themeMode ?? this.themeMode;
@@ -109,8 +132,18 @@ class Prefs extends ChangeNotifier {
     this.groupByCountry = groupByCountry ?? this.groupByCountry;
     this.welcomeDone = welcomeDone ?? this.welcomeDone;
     this.clipboardImport = clipboardImport ?? this.clipboardImport;
+    this.lastVersion = lastVersion ?? this.lastVersion;
+    this.showWhatsNew = showWhatsNew ?? this.showWhatsNew;
     _save();
     notifyListeners();
+  }
+
+  /// Сохраняет заметки релиза [version] до установки: после обновления демон о них уже не знает.
+  void rememberNotes(String version, String notes) {
+    if (notesVersion == version && notesText == notes) return;
+    notesVersion = version;
+    notesText = notes;
+    _save();
   }
 
   /// Запоминает положение и размер окна (слушателей не будят: интерфейс от этого не меняется).
@@ -121,6 +154,25 @@ class Prefs extends ChangeNotifier {
   }
 
   /// Свернуть/развернуть одну группу списка узлов.
+  /// Отпечаток ссылки (FNV-1a): сама ссылка с ключами в файл настроек интерфейса не попадает.
+  static String clipFingerprint(String link) {
+    var h = 0xcbf29ce484222325;
+    for (final c in link.trim().codeUnits) {
+      h = ((h ^ c) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF;
+    }
+    return h.toRadixString(16);
+  }
+
+  bool clipWasOffered(String link) => clipSeen.contains(clipFingerprint(link));
+
+  void markClipOffered(String link) {
+    final f = clipFingerprint(link);
+    if (clipSeen.contains(f)) return;
+    clipSeen = [...clipSeen, f];
+    if (clipSeen.length > 50) clipSeen = clipSeen.sublist(clipSeen.length - 50);
+    _save();
+  }
+
   void toggleGroup(String key) => setCollapsed(collapsed.contains(key) ? (collapsed.toSet()..remove(key)) : (collapsed.toSet()..add(key)));
 
   void setCollapsed(Set<String> keys) {
@@ -134,7 +186,7 @@ class Prefs extends ChangeNotifier {
     if (f == null) return;
     try {
       f.parent.createSync(recursive: true);
-      f.writeAsStringSync(jsonEncode({'close_to_tray': closeToTray, 'start_hidden': startHidden, 'theme_mode': themeMode, 'accent': accent, if (customAccent != null) 'custom_accent': customAccent, 'text_scale': textScale, 'amoled': amoled, 'compact': compact, 'group_by_country': groupByCountry, 'welcome_done': welcomeDone, 'clipboard_import': clipboardImport, 'collapsed_groups': collapsed.toList()..sort(), if (windowBounds != null) 'window': boundsToJson(windowBounds!)}));
+      f.writeAsStringSync(jsonEncode({'close_to_tray': closeToTray, 'start_hidden': startHidden, 'theme_mode': themeMode, 'accent': accent, if (customAccent != null) 'custom_accent': customAccent, 'text_scale': textScale, 'amoled': amoled, 'compact': compact, 'group_by_country': groupByCountry, 'welcome_done': welcomeDone, 'clipboard_import': clipboardImport, 'last_version': lastVersion, 'show_whats_new': showWhatsNew, if (notesVersion.isNotEmpty) 'notes_version': notesVersion, if (notesText.isNotEmpty) 'notes_text': notesText, if (clipSeen.isNotEmpty) 'clip_seen': clipSeen, 'collapsed_groups': collapsed.toList()..sort(), if (windowBounds != null) 'window': boundsToJson(windowBounds!)}));
     } catch (_) {}
   }
 }

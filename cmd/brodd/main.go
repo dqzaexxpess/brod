@@ -33,7 +33,7 @@ import (
 	"brod/supervisor"
 )
 
-// version: номер сборки и платформа (0.4.12-linux, 0.4.12-windows; у Android ядро в приложении называет себя 0.4.12-android). Подменяется при сборке: -ldflags "-X main.version=…".
+// version: номер сборки и платформа (0.5.0-linux, 0.5.0-windows; у Android ядро в приложении называет себя 0.5.0-android). Подменяется при сборке: -ldflags "-X main.version=…".
 var version = buildinfo.Version + "-" + runtime.GOOS
 
 func main() {
@@ -105,17 +105,33 @@ func realMain() {
 	if *stateDir == paths.StateDir() {
 		var merr error
 		if migrated, merr = paths.MigrateLegacyState(); merr != nil {
-			log.Fatal(merr)
+			fatal(merr)
 		}
 	}
 	if err := os.MkdirAll(*stateDir, 0o700); err != nil {
-		log.Fatal(err)
+		fatal(err)
+	}
+	// Windows: каталог состояния закрывается ДО создания run и файлов в нём: новые файлы (WAL/SHM, журналы, lock) и подкаталог run
+	// унаследуют закрытый ACL, в том числе при первом запуске из zip, когда установщик каталог не готовил (см. paths.PrivateDirArgs)
+	// сообщения этих шагов копятся и пишутся в brodd.log после setupLog: раньше они шли в stderr, которого у службы нет, и ошибки терялись
+	// (приёмка Windows №13)
+	var startupNotes []string
+	if runtime.GOOS == "windows" {
+		if err := paths.HardenDir(*stateDir); err != nil {
+			startupNotes = append(startupNotes, fmt.Sprintf("права на каталог состояния: %v", err))
+		}
+		// после запуска zip-демона с повышением на каталоге остаётся явная наследуемая запись пользователя: снимаем (консервативно)
+		if n, err := paths.PruneDirGrants(*stateDir); err != nil {
+			startupNotes = append(startupNotes, fmt.Sprintf("права на каталог состояния: снятие лишних наследуемых записей: %v", err))
+		} else if n > 0 {
+			startupNotes = append(startupNotes, fmt.Sprintf("права на каталог состояния: снято лишних наследуемых записей: %d", n))
+		}
 	}
 	// Windows: сокет лежит в подкаталоге run, его создаёт install.ps1 с правами для пользователя; здесь — только запасной путь
 	// (разработка без службы). Права создаваемого здесь каталога — унаследованные от каталога состояния, то есть без пользователя.
 	if runtime.GOOS == "windows" {
 		if err := os.MkdirAll(filepath.Dir(*sock), 0o700); err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 	}
 	if migrated != "" {
@@ -126,9 +142,12 @@ func realMain() {
 		log.Printf("журнал brodd.log недоступен, пишу только в stderr: %v", err)
 	}
 	log.Printf("запуск brodd %s, PID %d, аргументы: %v", version, os.Getpid(), os.Args[1:])
+	for _, n := range startupNotes {
+		log.Print(n)
+	}
 	release, err := paths.Lock(filepath.Join(*stateDir, "brodd.lock"))
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 	defer release()
 
@@ -192,12 +211,12 @@ func realMain() {
 		},
 	})
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 	srv.Core, srv.VPN = sup.Core, sup
 	ln, err := api.ListenUnix(*sock)
 	if err != nil {
-		log.Fatalf("сокет %s: %v", *sock, err)
+		fatalf("сокет %s: %v", *sock, err)
 	}
 	go func() {
 		if err := api.Serve(ctx, ln, srv.Handler(true)); err != nil {
@@ -207,7 +226,7 @@ func realMain() {
 	if *apiAddr != "" {
 		tln, err := net.Listen("tcp", *apiAddr)
 		if err != nil {
-			log.Fatalf("API %s: %v", *apiAddr, err)
+			fatalf("API %s: %v", *apiAddr, err)
 		}
 		host, port, _ := net.SplitHostPort(*apiAddr)
 		writeAPIAccess(filepath.Dir(*sock), *apiAddr, sup.Core().APIToken())

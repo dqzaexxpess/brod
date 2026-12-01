@@ -2,6 +2,9 @@ package core
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -60,5 +63,49 @@ func TestBackupRoundTrip(t *testing.T) {
 	}
 	if _, err := c.ImportBackup(Backup{Version: 99}, "user"); err == nil {
 		t.Fatal("неизвестная версия должна отклоняться")
+	}
+}
+
+// Аккаунт WARP переезжает вместе с копией; на устройстве, где WARP уже настроен, он не заменяется.
+func TestBackupCarriesWarpAccount(t *testing.T) {
+	dirA := t.TempDir()
+	raw, _ := json.Marshal(fakeWarp())
+	if err := os.WriteFile(filepath.Join(dirA, "warp-account.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newCore(t, dirA)
+	defer a.Close()
+	b, err := a.ExportBackup()
+	if err != nil || len(b.WarpAccount) == 0 {
+		t.Fatalf("аккаунт не попал в копию: %v", err)
+	}
+	enc, _ := json.Marshal(b)
+	var b2 Backup
+	if err := json.Unmarshal(enc, &b2); err != nil {
+		t.Fatal(err)
+	}
+
+	c := startCore(t, t.TempDir())
+	if c.WarpEnabled() {
+		t.Fatal("в чистом каталоге WARP уже настроен")
+	}
+	rep, err := c.ImportBackup(b2, "user")
+	if err != nil || !rep.Warp || len(rep.Skipped) != 0 {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	if got, _ := readWarpAccountFile(c.cfg.WarpAccountFile); got == nil || got.PrivateKey != fakeWarp().PrivateKey {
+		t.Fatalf("файл аккаунта не записан: %+v", got)
+	}
+	// повторное восстановление не затирает настроенный аккаунт и говорит об этом
+	rep, err = c.ImportBackup(b2, "user")
+	if err != nil || rep.Warp {
+		t.Fatalf("второй раз: %+v %v", rep, err)
+	}
+	found := false
+	for _, s := range rep.Skipped {
+		found = found || strings.Contains(s, "аккаунт WARP")
+	}
+	if !found {
+		t.Fatalf("нет пояснения про пропуск: %v", rep.Skipped)
 	}
 }

@@ -98,6 +98,10 @@ class _TrafficTab extends StatelessWidget {
           const SizedBox(height: 12),
           _DailyCard(model: model),
           const SizedBox(height: 12),
+          AppsTrafficCard(model: model),
+          const SizedBox(height: 12),
+          ServiceCheckCard(model: model),
+          const SizedBox(height: 12),
           Card.outlined(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -209,6 +213,7 @@ class _ConnsTab extends StatelessWidget {
             child: Row(children: [
               Expanded(
                 child: TextField(
+                  onTapOutside: dropFocus,
                   decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Поиск: адрес, процесс, узел', isDense: true, border: OutlineInputBorder()),
                   onChanged: (v) => model.setConnsView(search: v),
                 ),
@@ -270,7 +275,7 @@ class _ConnTile extends StatelessWidget {
           decoration: BoxDecoration(border: Border.all(color: col), borderRadius: BorderRadius.circular(6)),
           child: Text(routeName(c), style: TextStyle(fontSize: 11, color: col)),
         ),
-        Text('${c.network.toUpperCase()} · ${c.open ? fmtAge(c.started) : 'закрыто'}${c.process.isEmpty ? '' : ' · ${c.process}'}', style: const TextStyle(fontSize: 12)),
+        Text('${c.network.toUpperCase()} · ${c.open ? fmtAge(c.started) : 'закрыто'}${c.process.isEmpty ? '' : ' · ${c.process}'}${c.ruleLayer == 'user' ? ' · №${c.ruleNo}' : ''}', style: const TextStyle(fontSize: 12)),
       ]),
       trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
         Text('↓ ${fmtBytes(c.down)}', style: const TextStyle(fontSize: 12)),
@@ -319,6 +324,7 @@ class _ConnDetails extends StatelessWidget {
       child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
         row('Адрес', c.dest),
         row('Маршрут', '${routeName(c)} · ${c.node}'),
+        if (c.ruleLabel.isNotEmpty) row('Правило', '${c.ruleLabel}${c.ruleText.isEmpty ? '' : '\n${c.ruleText}'}'),
         row('Вход', '${c.inbound} (${c.network.toUpperCase()})'),
         row('Откуда', c.source),
         if (c.process.isNotEmpty) row('Процесс', c.process),
@@ -404,6 +410,7 @@ class _LogTabState extends State<_LogTab> {
                 }),
               );
               final field = TextField(
+                onTapOutside: dropFocus,
                 decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Фильтр', isDense: true, border: OutlineInputBorder()),
                 onChanged: (v) => setState(() => _q = v),
               );
@@ -541,4 +548,198 @@ class _DailyCardState extends State<_DailyCard> {
         const SizedBox(width: 4),
         Text(t, style: const TextStyle(fontSize: 11)),
       ]);
+}
+
+/// Проверка сервисов через активный выход: кнопка «Проверить», тип адреса и статус каждого сервиса. Только по кнопке, ничего не сохраняется.
+class ServiceCheckCard extends StatelessWidget {
+  const ServiceCheckCard({super.key, required this.model});
+
+  final AppModel model;
+
+  static const _status = {
+    'available': ('Доступен', Icons.check_circle_outline),
+    'limited': ('Ограничен', Icons.error_outline),
+    'unavailable': ('Недоступен', Icons.block),
+    'unknown': ('Не удалось проверить', Icons.help_outline),
+  };
+  static const _kind = {
+    'datacenter': 'дата-центр',
+    'residential': 'домашний или провайдерский',
+    'mobile': 'мобильный',
+    'business': 'организация',
+    'unknown': 'не определён',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: model,
+      builder: (context, _) {
+        final cs = Theme.of(context).colorScheme;
+        final small = Theme.of(context).textTheme.bodySmall;
+        final r = model.serviceReport;
+        Color colorOf(String s) => switch (s) {
+              'available' => cs.primary,
+              'limited' => cs.tertiary,
+              'unavailable' => cs.error,
+              _ => cs.onSurfaceVariant,
+            };
+        return Card.outlined(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text('Проверка сервисов', style: Theme.of(context).textTheme.labelLarge)),
+                FilledButton.tonal(
+                  onPressed: model.serviceChecking ? null : model.runServiceCheck,
+                  child: model.serviceChecking
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Text('Проверить'),
+                ),
+              ]),
+              const SizedBox(height: 8),
+              if (r == null && model.serviceError.isEmpty)
+                Text('Какие сервисы открываются через текущий выход: ChatGPT, Gemini, Netflix, YouTube Premium. Входа в аккаунты нет.', style: small),
+              if (model.serviceError.isNotEmpty) Text(model.serviceError, style: small?.copyWith(color: cs.error)),
+              if (r != null) ...[
+                Text('Выход: ${[r.ip, r.country].where((e) => e.isNotEmpty).join(' ')}', style: small),
+                const SizedBox(height: 2),
+                Text(
+                  'Тип адреса: ${_kind[r.ipKind] ?? r.ipKind}${r.ipFlags.isEmpty ? '' : ' (помечен: ${r.ipFlags.join(', ')})'}',
+                  style: small,
+                ),
+                const SizedBox(height: 8),
+                for (final s in r.services)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Icon((_status[s.status] ?? _status['unknown']!).$2, size: 20, color: colorOf(s.status)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text('${s.name}: ${(_status[s.status] ?? _status['unknown']!).$1}${s.region.isEmpty ? '' : ' [${s.region}]'}'),
+                          if (s.detail.isNotEmpty) Text(s.detail, style: small?.copyWith(color: cs.onSurfaceVariant)),
+                        ]),
+                      ),
+                    ]),
+                  ),
+                const SizedBox(height: 4),
+                Text(r.note.isNotEmpty ? r.note : 'Это эвристика по ответам сайтов; результат не гарантия.', style: small?.copyWith(color: cs.onSurfaceVariant)),
+              ],
+            ]),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Трафик по программам: топ за сегодня или за 7 дней. Учёт по умолчанию выключен; данные только на этом устройстве.
+class AppsTrafficCard extends StatefulWidget {
+  const AppsTrafficCard({super.key, required this.model});
+
+  final AppModel model;
+
+  @override
+  State<AppsTrafficCard> createState() => _AppsTrafficCardState();
+}
+
+class _AppsTrafficCardState extends State<AppsTrafficCard> {
+  Timer? _t;
+  bool _week = false;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(widget.model.loadAppTraffic);
+    _t = Timer.periodic(const Duration(seconds: 30), (_) => widget.model.loadAppTraffic());
+  }
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _clear() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Стереть статистику по программам?'),
+        content: const Text('Накопленные данные за все дни будут удалены.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Стереть')),
+        ],
+      ),
+    );
+    if (ok == true) await widget.model.clearAppTraffic();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.model,
+      builder: (context, _) {
+        final st = widget.model.appTraffic;
+        final cs = Theme.of(context).colorScheme;
+        final small = Theme.of(context).textTheme.bodySmall;
+        final rows = (_week ? st.range : st.today).take(10).toList();
+        final peak = rows.fold<int>(1, (m, r) => math.max(m, r.total));
+        return Card.outlined(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text('Трафик по программам', style: Theme.of(context).textTheme.labelLarge)),
+                if (st.enabled)
+                  SegmentedButton<bool>(
+                    showSelectedIcon: false,
+                    segments: [
+                      const ButtonSegment(value: false, label: Text('Сегодня')),
+                      ButtonSegment(value: true, label: Text('${st.days} дн.')),
+                    ],
+                    selected: {_week},
+                    onSelectionChanged: (v) => setState(() => _week = v.first),
+                  ),
+              ]),
+              const SizedBox(height: 8),
+              if (!st.enabled) ...[
+                Text(
+                  'Учёт выключен. После включения Brod считает, сколько скачала и отправила каждая программа. Данные остаются только на этом устройстве, '
+                  'никуда не отправляются, не попадают в отчёты и копии и стираются через ${st.keepDays} дней.',
+                  style: small,
+                ),
+                const SizedBox(height: 8),
+                FilledButton.tonalIcon(icon: const Icon(Icons.query_stats), label: const Text('Включить учёт'), onPressed: () => widget.model.setAppTrafficOn(true)),
+              ] else ...[
+                if (rows.isEmpty)
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 16), child: Center(child: Text('Данные копятся по мере работы')))
+                else
+                  for (final r in rows)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Row(children: [
+                          Expanded(child: Text(r.app.isEmpty ? 'не определено' : r.app, overflow: TextOverflow.ellipsis)),
+                          Text('↓ ${fmtBytes(r.down)}   ↑ ${fmtBytes(r.up)}', style: small),
+                        ]),
+                        const SizedBox(height: 3),
+                        ClipRRect(borderRadius: BorderRadius.circular(2), child: LinearProgressIndicator(value: r.total / peak, minHeight: 4, backgroundColor: cs.outlineVariant.withValues(alpha: 0.4))),
+                      ]),
+                    ),
+                const SizedBox(height: 8),
+                Text('Имя программы известно только у соединений через TUN; хранится ${st.keepDays} дней, только на этом устройстве.', style: small),
+                const SizedBox(height: 4),
+                Wrap(spacing: 8, children: [
+                  TextButton.icon(icon: const Icon(Icons.delete_outline), label: const Text('Стереть'), onPressed: _clear),
+                  TextButton.icon(icon: const Icon(Icons.visibility_off_outlined), label: const Text('Выключить учёт'), onPressed: () => widget.model.setAppTrafficOn(false)),
+                ]),
+              ],
+            ]),
+          ),
+        );
+      },
+    );
+  }
 }
