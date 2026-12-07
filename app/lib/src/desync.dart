@@ -20,7 +20,9 @@ const desyncPresetInfos = <DesyncPresetInfo>[
   DesyncPresetInfo('split-sni', 'Разрез ClientHello на имени сайта'),
   DesyncPresetInfo('disorder-midsld', 'Первый кусок позже второго'),
   DesyncPresetInfo('fake-ttl', 'Ложный ClientHello с коротким TTL', linuxOnly: true, androidToo: true),
+  DesyncPresetInfo('fake-ttl-rnd', 'Ложный ClientHello со случайными полями и именем', linuxOnly: true, androidToo: true),
   DesyncPresetInfo('fake-md5sig', 'Ложный ClientHello с подписью TCP-MD5', linuxOnly: true),
+  DesyncPresetInfo('oob-sni', 'Срочный байт после первого куска (рискованно)', linuxOnly: true, androidToo: true),
 ];
 
 /// Ложные пакеты, доступные на платформе (как в `desyncPlatformNote`): Linux все, Android короткий TTL, Windows ни одного. Уже выбранное значение остаётся в списке.
@@ -40,7 +42,7 @@ final _hostRe = RegExp(r'^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$');
 
 /// Значение редактора desync: то, что хранится в поле `desync` правила. Поля, которых редактор не знает, при правке не теряются.
 class DesyncSpec {
-  DesyncSpec({this.profile = 'off', this.preset = '', this.split = '', this.disorder = false, this.fooling = '', this.fakeTtl = '', this.fakeSni = '', this.pauseMin = '', this.pauseMax = '', Map<String, dynamic>? extra}) : extra = extra ?? {};
+  DesyncSpec({this.profile = 'off', this.preset = '', this.split = '', this.disorder = false, this.fooling = '', this.fakeTtl = '', this.fakeSni = '', this.pauseMin = '', this.pauseMax = '', this.oob = false, List<String>? fakeMods, Map<String, dynamic>? extra}) : fakeMods = fakeMods ?? [], extra = extra ?? {};
 
   String profile; // off | auto | custom
   String preset; // только при auto; пусто — первый набор платформы
@@ -48,9 +50,11 @@ class DesyncSpec {
   bool disorder;
   String fooling; // '' | ttl | md5sig | badsum | badseq
   String fakeTtl, fakeSni, pauseMin, pauseMax;
+  bool oob; // один срочный байт после первого куска (Linux и Android)
+  List<String> fakeMods; // rnd | rndsni: случайные поля и имя в ложном пакете
   final Map<String, dynamic> extra;
 
-  static const _known = {'profile', 'preset', 'split', 'disorder', 'fooling', 'fake_ttl', 'fake_sni', 'pause_min_ms', 'pause_max_ms'};
+  static const _known = {'profile', 'preset', 'split', 'disorder', 'fooling', 'fake_ttl', 'fake_sni', 'fake_mods', 'oob', 'pause_min_ms', 'pause_max_ms'};
 
   factory DesyncSpec.fromJson(Map<String, dynamic>? j) {
     if (j == null) return DesyncSpec();
@@ -64,6 +68,8 @@ class DesyncSpec {
       fooling: (j['fooling'] as String?) ?? '',
       fakeTtl: num0(j['fake_ttl']),
       fakeSni: (j['fake_sni'] as String?) ?? '',
+      oob: j['oob'] == true,
+      fakeMods: [for (final m in (j['fake_mods'] as List?) ?? const []) '$m'],
       pauseMin: num0(j['pause_min_ms']),
       pauseMax: num0(j['pause_max_ms']),
       extra: {for (final e in j.entries) if (!_known.contains(e.key)) e.key: e.value},
@@ -80,7 +86,7 @@ class DesyncSpec {
     for (final s in pts) {
       if (!_pointRe.hasMatch(s)) return 'Точка разреза «$s»: нужно число байт (1–65535) или sni_start, sni_mid, midsld, sni_end, sni_ext, ext_start с поправкой вида +1';
     }
-    if (pts.isEmpty && !disorder && fooling.isEmpty) return 'Задайте разрез, disorder или ложный пакет';
+    if (pts.isEmpty && !disorder && fooling.isEmpty && !oob) return 'Задайте разрез, disorder или ложный пакет';
     final ttl = fakeTtl.trim().isEmpty ? 0 : int.tryParse(fakeTtl.trim());
     if (ttl == null || ttl < 0 || ttl > 255) return 'TTL ложного пакета от 1 до 255';
     if (ttl != 0 && fooling.isEmpty && !disorder) return 'TTL нужен только вместе с ложным пакетом или disorder';
@@ -88,6 +94,8 @@ class DesyncSpec {
       if (fooling.isEmpty) return 'Имя в ложном пакете задаётся только вместе со способом ложного пакета';
       if (!_hostRe.hasMatch(fakeSni.trim().toLowerCase())) return 'Имя в ложном пакете: нужно имя сайта вроде www.example.com';
     }
+    if (fakeMods.isNotEmpty && fooling.isEmpty) return 'Случайные поля ложного пакета задаются только вместе со способом ложного пакета';
+    if (fakeMods.contains('rndsni') && fakeSni.trim().isNotEmpty) return 'Случайное имя заменяет имя в ложном пакете: задайте что-то одно';
     final lo = pauseMin.trim().isEmpty ? 0 : int.tryParse(pauseMin.trim());
     final hi = pauseMax.trim().isEmpty ? 0 : int.tryParse(pauseMax.trim());
     if (lo == null || hi == null || lo < 0 || hi < 0 || lo > 5000 || hi > 5000) return 'Пауза от 0 до 5000 мс';
@@ -111,6 +119,8 @@ class DesyncSpec {
           if (fooling.isNotEmpty) 'fooling': fooling,
           if (n(fakeTtl) != 0) 'fake_ttl': n(fakeTtl),
           if (fakeSni.trim().isNotEmpty) 'fake_sni': fakeSni.trim().toLowerCase(),
+          if (fakeMods.isNotEmpty) 'fake_mods': fakeMods,
+          if (oob) 'oob': true,
           if (n(pauseMin) != 0) 'pause_min_ms': n(pauseMin),
           if (n(pauseMax) != 0) 'pause_max_ms': n(pauseMax),
           ...extra,
@@ -202,6 +212,8 @@ class _DesyncSectionState extends State<DesyncSection> {
       ..fooling = n.fooling
       ..fakeTtl = n.fakeTtl
       ..fakeSni = n.fakeSni
+      ..fakeMods = n.fakeMods
+      ..oob = n.oob
       ..pauseMin = n.pauseMin
       ..pauseMax = n.pauseMax;
     notice = widget.onTakeOver?.call() ?? '';
@@ -290,6 +302,45 @@ class _DesyncSectionState extends State<DesyncSection> {
         ),
         _tf(ttl, 'TTL ложного пакета', '4', (v) => s.fakeTtl = v, number: true),
         _tf(sni, 'Имя в ложном пакете', 'www.google.com', (v) => s.fakeSni = v),
+        if (s.fooling.isNotEmpty) ...[
+          SwitchListTile(
+            key: const Key('desync-mod-rnd'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('Случайные поля в ложном пакете'),
+            subtitle: const Text('random и session id ложного ClientHello заменяются случайными байтами'),
+            value: s.fakeMods.contains('rnd'),
+            onChanged: (v) {
+              v ? s.fakeMods.add('rnd') : s.fakeMods.remove('rnd');
+              _changed();
+            },
+          ),
+          SwitchListTile(
+            key: const Key('desync-mod-rndsni'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('Случайное имя в ложном пакете'),
+            subtitle: const Text('Вместо заданного имени; поле имени выше тогда не нужно'),
+            value: s.fakeMods.contains('rndsni'),
+            onChanged: (v) {
+              v ? s.fakeMods.add('rndsni') : s.fakeMods.remove('rndsni');
+              _changed();
+            },
+          ),
+        ],
+        if (Platform.isLinux || Platform.isAndroid)
+          SwitchListTile(
+            key: const Key('desync-oob'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('Срочный байт после первого куска (oob)'),
+            subtitle: const Text('Сервер его отбрасывает, DPI видит лишний байт. Сервер, читающий срочные данные в поток, оборвёт соединение: включайте после подбора'),
+            value: s.oob,
+            onChanged: (v) {
+              s.oob = v;
+              _changed();
+            },
+          ),
         Row(children: [
           Expanded(child: _tf(pmin, 'Пауза от, мс', '0', (v) => s.pauseMin = v, number: true)),
           const SizedBox(width: 8),

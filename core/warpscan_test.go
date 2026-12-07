@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,14 +164,14 @@ func TestNewCoreUsesRememberedWarpProfile(t *testing.T) {
 	}
 	c2.Close()
 
-	netID = "wifi:192.168.0.1" // другая сеть: прежний профиль остаётся в настройках, запомненного для неё нет
+	netID = "wifi:192.168.0.1" // другая сеть: запомненного для неё нет, подобранный под прежнюю сеть профиль сбрасывается к умолчанию
 	c3, err := New(Config{StateDir: dir, AppPort: nextPort(), LogLevel: "error", Manual: true, NetID: func() string { return netID }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c3.Close()
-	if got := c3.profileOf(); got != good {
-		t.Fatalf("настройки не должны меняться в сети без профиля: %v", got)
+	if got := c3.profileOf(); got == good || got.Endpoint != "engage.cloudflareclient.com" {
+		t.Fatalf("в сети без профиля нужны умолчания, а не профиль чужой сети: %v", got)
 	}
 	// авто выключено: профиль сети не подставляется
 	_ = c3.st.SetSetting(SetWarpAuto, "0")
@@ -358,6 +359,26 @@ func TestWarpRememberedBad(t *testing.T) {
 	c.warpMemoSet(func(m *warpMemoRec) { m.downAt = time.Now().Add(-time.Minute) })
 	if c.warpRememberedBad() {
 		t.Fatal("упал только что: рано")
+	}
+}
+
+// После ручной смены транспорта профиль, на котором WARP лёг, считается негодным через 3 минуты, а не через 10.
+func TestWarpRememberedBadSoonerAfterManualTransport(t *testing.T) {
+	c, _ := scanCore(t, func(WarpProfile) prober.Result { return prober.Result{} })
+	c.cfg.NetID = func() string { return "wifi:manual" }
+	c.warpDown.Store(true)
+	c.warpMemoSet(func(m *warpMemoRec) { m.downAt = time.Now().Add(-4 * time.Minute) })
+	if c.warpRememberedBad() {
+		t.Fatal("4 минуты без ручной смены: рано (срок 10)")
+	}
+	// то же самое записывает SetSetting при смене warp.transport (в тестовом ядре без аккаунта транспорт недоступен)
+	_ = c.st.SetSetting(warpManualAtKey, strconv.FormatInt(time.Now().Unix(), 10))
+	if !c.warpRememberedBad() {
+		t.Fatal("после ручной смены транспорта срок 3 минуты, а упал 4 минуты назад")
+	}
+	_ = c.st.SetSetting(warpManualAtKey, "1") // давняя смена: окно прошло
+	if c.warpRememberedBad() {
+		t.Fatal("окно ручной смены прошло: срок снова 10 минут")
 	}
 }
 

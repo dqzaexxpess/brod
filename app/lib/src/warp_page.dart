@@ -138,11 +138,17 @@ class _WarpPageState extends State<WarpPage> {
       // автоподбор при сбое сам вернул бы маскировку: явный выбор «без маскировки» он не должен молча менять
       if (s.auto) {
         await m.setWarpAuto(false);
+        await m.setSetting('warp.auto_off_by_mode', '1');
         if (mounted) showToast(context, 'Автоподбор выключен, чтобы он не менял выбранный режим');
       }
       await m.applyWarpParams({'warp.mask': 'none'});
     } else if (mode == 'awg' && cur == 'none') {
       await m.applyWarpParams({'warp.mask': 'quic'});
+    }
+    // автоподбор выключили мы при выборе «WireGuard»: уходя из него, возвращаем, иначе профиль под сеть больше не подбирается
+    if (mode != 'wireguard' && m.settings['warp.auto_off_by_mode'] == '1') {
+      await m.setWarpAuto(true);
+      await m.setSetting('warp.auto_off_by_mode', '0');
     }
   }
 
@@ -343,7 +349,12 @@ class _WarpPageState extends State<WarpPage> {
         title: const Text('Подбирать сам при смене сети'),
         subtitle: Text(s.isMasque ? 'Только для WireGuard и AmneziaWG' : 'Если WARP замолчал в новой сети'),
         value: s.auto,
-        onChanged: s.enabled && !s.isMasque ? m.setWarpAuto : null,
+        onChanged: s.enabled && !s.isMasque
+            ? (v) async {
+                await m.setWarpAuto(v);
+                if (m.settings['warp.auto_off_by_mode'] == '1') await m.setSetting('warp.auto_off_by_mode', '0'); // выбор пользователя важнее
+              }
+            : null,
       ),
     ]);
   }

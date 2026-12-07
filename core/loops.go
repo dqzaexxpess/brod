@@ -126,6 +126,7 @@ func (c *Core) startLoops(ctx context.Context) {
 	c.goLoop("health", func() { c.healthLoop(ctx) })
 	c.goLoop("standby", func() { c.standbyLoop(ctx) })
 	c.goLoop("netmode", func() { c.netModeLoop(ctx) })
+	c.goLoop("desync-net", func() { c.desyncNetLoop(ctx) })
 	if c.warpOn {
 		c.goLoop("warp", func() { c.warpLoop(ctx) })
 		if !c.warpMasque() { // подбор профилей (адрес, порт, маска AWG) относится только к WireGuard

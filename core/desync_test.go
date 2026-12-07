@@ -117,3 +117,55 @@ func TestDesyncCandidates(t *testing.T) {
 		t.Fatalf("на linux доступны все пресеты, получено %d из %d", n, len(desyncPresets))
 	}
 }
+
+func TestDesyncFakeModsAndOOB(t *testing.T) {
+	ok := []DesyncRule{
+		{Profile: DesyncCustom, Fooling: "ttl", FakeMods: []string{"rnd"}},
+		{Profile: DesyncCustom, Split: []string{"sni_mid"}, Fooling: "ttl", FakeMods: []string{"RND", "rndsni"}},
+		{Profile: DesyncCustom, Split: []string{"3"}, OOB: true},
+	}
+	for i := range ok {
+		if err := ok[i].validate("linux"); err != nil {
+			t.Errorf("случай %d: %v", i, err)
+		}
+	}
+	bad := map[string]DesyncRule{
+		"моды без ложного пакета": {Profile: DesyncCustom, Split: []string{"sni_mid"}, FakeMods: []string{"rnd"}},
+		"неизвестный мод":         {Profile: DesyncCustom, Fooling: "ttl", FakeMods: []string{"dupsid"}},
+		"повтор":                  {Profile: DesyncCustom, Fooling: "ttl", FakeMods: []string{"rnd", "rnd"}},
+		"rndsni и fake_sni":       {Profile: DesyncCustom, Fooling: "ttl", FakeSNI: "www.example.com", FakeMods: []string{"rndsni"}},
+	}
+	for name, d := range bad {
+		if err := d.validate("linux"); err == nil {
+			t.Errorf("%s: ошибки нет", name)
+		}
+	}
+	oob := DesyncRule{Profile: DesyncCustom, Split: []string{"3"}, OOB: true}
+	if err := oob.validate("windows"); err == nil {
+		t.Error("срочный байт на Windows должен отклоняться")
+	}
+	o := (&DesyncRule{Profile: DesyncCustom, Split: []string{"3"}, Fooling: "ttl", FakeMods: []string{"rnd"}, OOB: true}).engineObject("linux")
+	if o["oob"] != true || len(o["fake_mods"].([]string)) != 1 {
+		t.Errorf("в объект движка не попали fake_mods и oob: %v", o)
+	}
+	for _, name := range []string{"fake-ttl-rnd", "oob-sni"} {
+		p, found := desyncPresetByName(name)
+		if !found {
+			t.Fatalf("нет пресета %s", name)
+		}
+		r := p.Rule
+		if err := r.validate("linux"); err != nil {
+			t.Errorf("пресет %s не проходит проверку: %v", name, err)
+		}
+		if len(DesyncCandidates("windows")) == 0 || func() bool {
+			for _, c := range DesyncCandidates("windows") {
+				if c.Name == name {
+					return true
+				}
+			}
+			return false
+		}() {
+			t.Errorf("пресет %s предлагается на Windows", name)
+		}
+	}
+}

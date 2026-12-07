@@ -1,0 +1,449 @@
+diff --git a/common/desync/conn.go b/common/desync/conn.go
+index f1a2ce5..8eefb3e 100644
+--- a/common/desync/conn.go
++++ b/common/desync/conn.go
+@@ -100,6 +100,9 @@ func (c *Conn) send(b []byte, sni *tf.MyServerName, plan Plan) error {
+ 	hole := firstSent
+ 	for i, segment := range plan.Segments {
+ 		if i == 0 && firstSent {
++			if c.options.OOB && tcp != nil {
++				c.sendOOB(tcp)
++			}
+ 			if err = sleepContext(c.ctx, segment.Pause); err != nil {
+ 				return err
+ 			}
+@@ -119,6 +122,9 @@ func (c *Conn) send(b []byte, sni *tf.MyServerName, plan Plan) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		if i == 0 && c.options.OOB && !last && tcp != nil {
++			c.sendOOB(tcp)
++		}
+ 		if !last {
+ 			if err = sleepContext(c.ctx, segment.Pause); err != nil {
+ 				return err
+@@ -128,6 +134,17 @@ func (c *Conn) send(b []byte, sni *tf.MyServerName, plan Plan) error {
+ 	return nil
+ }
+ 
++// sendOOB writes the urgent byte after the first piece. A platform without it, or a failed send, degrades to the plain split with one log line:
++// the stream is intact either way, since the byte is out of band.
++func (c *Conn) sendOOB(tcp *net.TCPConn) {
++	if err := sendOOBByte(tcp, oobByte); err != nil {
++		warnOnce(c.ctx, c.logger, "desync: oob unavailable ("+err.Error()+"); splitting only")
++	}
++}
++
++// oobByte is the urgent byte; the value is arbitrary (a server that drops it never shows it, a DPI reads it as part of the stream).
++const oobByte = 'a'
++
+ func (c *Conn) fallbackDelay() time.Duration { return C.TLSFragmentFallbackDelay }
+ 
+ // writeLowTTL is the first piece of disorder: written with the expiring TTL, then the TTL is restored. The kernel stamps the TTL on a
+@@ -156,7 +173,7 @@ func (c *Conn) applyFooling(tcp *net.TCPConn, b []byte, sni *tf.MyServerName, pl
+ 	fakeSNI := c.options.EffectiveFakeSNI()
+ 	fileStep := func(md5 bool) error {
+ 		end := plan.Segments[0].End
+-		return sendFakeViaFile(c.ctx, tcp, BuildDecoy(b, sni, end, fakeSNI), b[:end], ttl, md5, fakeSettle)
++		return sendFakeViaFile(c.ctx, tcp, BuildDecoyMods(b, sni, end, fakeSNI, c.options.FakeMods, c.rnd), b[:end], ttl, md5, fakeSettle)
+ 	}
+ 	rawStep := func(method tlsspoof.Method) error {
+ 		injector, err := tlsspoof.NewInjector(tcp, method)
+diff --git a/common/desync/oob_linux.go b/common/desync/oob_linux.go
+new file mode 100644
+index 0000000..ba25350
+--- /dev/null
++++ b/common/desync/oob_linux.go
+@@ -0,0 +1,25 @@
++//go:build linux
++
++package desync
++
++import (
++	"net"
++
++	"golang.org/x/sys/unix"
++)
++
++// sendOOBByte sends one byte as TCP urgent data (MSG_OOB) on the socket under tcp.
++func sendOOBByte(tcp *net.TCPConn, b byte) error {
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var sendErr error
++	if err := raw.Write(func(fd uintptr) bool {
++		sendErr = unix.Sendto(int(fd), []byte{b}, unix.MSG_OOB, nil)
++		return sendErr != unix.EAGAIN // the socket is not writable yet: wait and repeat
++	}); err != nil {
++		return err
++	}
++	return sendErr
++}
+diff --git a/common/desync/oob_linux_test.go b/common/desync/oob_linux_test.go
+new file mode 100644
+index 0000000..96faf5e
+--- /dev/null
++++ b/common/desync/oob_linux_test.go
+@@ -0,0 +1,83 @@
++//go:build linux
++
++package desync
++
++import (
++	"context"
++	"net"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/option"
++)
++
++// serveOOB is serve with SO_OOBINLINE set as asked on the accepted socket.
++func serveOOB(t *testing.T, inline bool) (addr string, got chan []byte) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	got = make(chan []byte, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer c.Close()
++		if inline {
++			raw, _ := c.(*net.TCPConn).SyscallConn()
++			raw.Control(func(fd uintptr) { syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_OOBINLINE, 1) })
++		}
++		var all []byte
++		buf := make([]byte, 65535)
++		c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
++		for {
++			n, err := c.Read(buf)
++			all = append(all, buf[:n]...)
++			if err != nil {
++				break
++			}
++		}
++		got <- all
++	}()
++	return ln.Addr().String(), got
++}
++
++func TestConnOOBByteIsDroppedByDefaultServer(t *testing.T) {
++	hello, _ := testHello(t, "www.example.com")
++	addr, got := serveOOB(t, false)
++	raw, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn := NewConn(raw, context.Background(), &option.DesyncOptions{Split: []string{"5"}, OOB: true, PauseMinMS: 30}, nil)
++	if n, err := conn.Write(hello); err != nil || n != len(hello) {
++		t.Fatalf("Write = %d, %v", n, err)
++	}
++	raw.(*net.TCPConn).CloseWrite()
++	if stream := <-got; string(stream) != string(hello) {
++		t.Fatalf("a server that keeps urgent data out of the stream got %d bytes, want the %d of the ClientHello", len(stream), len(hello))
++	}
++}
++
++// The risk the option documents: a server that reads urgent data inline sees the byte inside the ClientHello.
++func TestConnOOBByteVisibleToInlineServer(t *testing.T) {
++	hello, _ := testHello(t, "www.example.com")
++	addr, got := serveOOB(t, true)
++	raw, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn := NewConn(raw, context.Background(), &option.DesyncOptions{Split: []string{"5"}, OOB: true, PauseMinMS: 30}, nil)
++	if _, err := conn.Write(hello); err != nil {
++		t.Fatal(err)
++	}
++	raw.(*net.TCPConn).CloseWrite()
++	stream := <-got
++	if len(stream) != len(hello)+1 || stream[5] != oobByte {
++		t.Fatalf("an inline server got %d bytes (want %d) with %q at 5", len(stream), len(hello)+1, stream[5:6])
++	}
++}
+diff --git a/common/desync/oob_other.go b/common/desync/oob_other.go
+new file mode 100644
+index 0000000..c12dda5
+--- /dev/null
++++ b/common/desync/oob_other.go
+@@ -0,0 +1,10 @@
++//go:build !linux
++
++package desync
++
++import "net"
++
++// sendOOBByte: Winsock follows RFC 1122 urgent data, which differs from the BSD semantics a server expects; not supported outside Linux and Android.
++func sendOOBByte(tcp *net.TCPConn, b byte) error {
++	return unavailable("oob needs Linux or Android")
++}
+diff --git a/common/desync/plan.go b/common/desync/plan.go
+index 4bfb3b5..b6b08b3 100644
+--- a/common/desync/plan.go
++++ b/common/desync/plan.go
+@@ -129,10 +129,41 @@ func BuildPlan(hello []byte, sni *tf.MyServerName, options *option.DesyncOptions
+ // long as the piece because the real piece later takes its place in the kernel's send queue (see fake_linux.go). The record stays a
+ // well-formed ClientHello prefix, so a DPI that parses it reads fakeSNI (or a prefix of it).
+ func BuildDecoy(hello []byte, sni *tf.MyServerName, end int, fakeSNI string) []byte {
++	return BuildDecoyMods(hello, sni, end, fakeSNI, nil, nil)
++}
++
++// Offsets inside a TLS record carrying a ClientHello: 5 bytes of record header, 4 of handshake header, 2 of version, then the 32-byte
++// random, then the session id length and the session id.
++const (
++	helloRandomAt    = 11
++	helloRandomLen   = 32
++	helloSessionIDAt = helloRandomAt + helloRandomLen
++)
++
++// BuildDecoyMods is BuildDecoy with the fake_mods of the options applied. rnd(n) returns a number in [0, n); with mods set it must not be
++// nil. The length never changes. Fields that lie partly outside hello[:end] are changed only up to end, so a cut inside the random
++// still leaves a prefix a DPI reads as random bytes.
++func BuildDecoyMods(hello []byte, sni *tf.MyServerName, end int, fakeSNI string, mods []string, rnd func(n int) int) []byte {
+ 	decoy := slices.Clone(hello[:end])
++	has := func(mod string) bool { return slices.Contains(mods, mod) }
++	if has("rnd") && rnd != nil {
++		fill := func(from, to int) {
++			for i := from; i < to && i < end; i++ {
++				decoy[i] = byte(rnd(256))
++			}
++		}
++		fill(helloRandomAt, helloRandomAt+helloRandomLen)
++		// the session id: its length byte stays (it frames the next field), the id itself is replaced
++		if helloSessionIDAt < len(hello) {
++			fill(helloSessionIDAt+1, helloSessionIDAt+1+int(hello[helloSessionIDAt]))
++		}
++	}
+ 	if sni == nil || sni.Length <= 0 {
+ 		return decoy
+ 	}
++	if has("rndsni") && rnd != nil {
++		fakeSNI = randomHost(sni.Length, rnd)
++	}
+ 	name := decoyHost(fakeSNI, sni.Length)
+ 	for i := 0; i < sni.Length; i++ {
+ 		if pos := sni.Index + i; pos < end {
+@@ -142,6 +173,26 @@ func BuildDecoy(hello []byte, sni *tf.MyServerName, end int, fakeSNI string) []b
+ 	return decoy
+ }
+ 
++// randomHost is a host-name-looking string of n bytes made of random lower-case letters and digits, with a dot before a three-letter top
++// level when n is long enough. It starts and ends with a letter.
++func randomHost(n int, rnd func(n int) int) string {
++	const letters = "abcdefghijklmnopqrstuvwxyz"
++	const alnum = letters + "0123456789"
++	b := make([]byte, n)
++	for i := range b {
++		b[i] = alnum[rnd(len(alnum))]
++	}
++	b[0] = letters[rnd(len(letters))]
++	b[n-1] = letters[rnd(len(letters))]
++	if n >= 8 {
++		b[n-4] = '.'
++		for i := n - 3; i < n; i++ {
++			b[i] = letters[rnd(len(letters))]
++		}
++	}
++	return string(b)
++}
++
+ // decoyHost is a host-name-looking string of exactly n bytes: fakeSNI cut to n, or padded in front with "w" (wwwwgoogle.com) when shorter.
+ // A cut or padded name stays made of letters, digits, dots and hyphens; a trailing dot or hyphen from the cut is replaced by a letter.
+ func decoyHost(fakeSNI string, n int) string {
+diff --git a/common/desync/plan_test.go b/common/desync/plan_test.go
+index f34a4e4..c418c92 100644
+--- a/common/desync/plan_test.go
++++ b/common/desync/plan_test.go
+@@ -226,3 +226,63 @@ func TestDecoyHost(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestBuildDecoyModsKeepLengthAndShape(t *testing.T) {
++	hello, sni := testHello(t, "discord.com")
++	next := 0
++	rnd := func(n int) int { next++; return (next*37 + 11) % n }
++	end := len(hello)
++	decoy := BuildDecoyMods(hello, sni, end, "www.google.com", []string{"rnd", "rndsni"}, rnd)
++	if len(decoy) != end {
++		t.Fatalf("length %d, want %d", len(decoy), end)
++	}
++	sidLen := int(hello[helloSessionIDAt])
++	changed := func(from, to int) int {
++		n := 0
++		for i := from; i < to; i++ {
++			if decoy[i] != hello[i] {
++				n++
++			}
++		}
++		return n
++	}
++	if changed(helloRandomAt, helloRandomAt+helloRandomLen) < helloRandomLen/2 {
++		t.Fatal("the random was not replaced")
++	}
++	if sidLen > 0 && changed(helloSessionIDAt+1, helloSessionIDAt+1+sidLen) < sidLen/2 {
++		t.Fatal("the session id was not replaced")
++	}
++	if decoy[helloSessionIDAt] != hello[helloSessionIDAt] {
++		t.Fatal("the session id length changed: the next field would be misread")
++	}
++	// everything outside random, session id and name stays as it was
++	for i := 0; i < end; i++ {
++		inRandom := i >= helloRandomAt && i < helloRandomAt+helloRandomLen
++		inSID := i > helloSessionIDAt && i <= helloSessionIDAt+sidLen
++		inName := i >= sni.Index && i < sni.Index+sni.Length
++		if !inRandom && !inSID && !inName && decoy[i] != hello[i] {
++			t.Fatalf("byte %d changed outside the modified fields", i)
++		}
++	}
++	name := string(decoy[sni.Index : sni.Index+sni.Length])
++	if len(name) != sni.Length || name == "discord.com" || name == decoyHost("www.google.com", sni.Length) {
++		t.Fatalf("rndsni produced %q", name)
++	}
++	for _, r := range name {
++		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.') {
++			t.Fatalf("rndsni name %q has a character that is not a host name's", name)
++		}
++	}
++	if name[0] == '.' || name[len(name)-1] == '.' {
++		t.Fatalf("rndsni name %q starts or ends with a dot", name)
++	}
++	// a piece that ends inside the random: only the part inside is changed, the length stays
++	cut := BuildDecoyMods(hello, sni, helloRandomAt+10, "www.google.com", []string{"rnd"}, rnd)
++	if len(cut) != helloRandomAt+10 {
++		t.Fatalf("a short piece has length %d", len(cut))
++	}
++	// no mods: identical to BuildDecoy
++	if string(BuildDecoyMods(hello, sni, end, "www.google.com", nil, nil)) != string(BuildDecoy(hello, sni, end, "www.google.com")) {
++		t.Fatal("no mods must equal BuildDecoy")
++	}
++}
+diff --git a/option/desync.go b/option/desync.go
+index 2738146..515b29a 100644
+--- a/option/desync.go
++++ b/option/desync.go
+@@ -28,6 +28,9 @@ const (
+ 	// DesyncDefaultFakeTTL is the TTL of the fake and of the first segment of
+ 	// disorder when fake_ttl is absent: a typical DPI sits two to five hops
+ 	// from the client, a server is further than that.
++	DesyncFakeModRnd    = "rnd"
++	DesyncFakeModRndSNI = "rndsni"
++
+ 	DesyncDefaultFakeTTL = 4
+ 	DesyncDefaultFakeSNI = "www.google.com"
+ 
+@@ -46,6 +49,7 @@ const (
+ )
+ 
+ var (
++	desyncFakeMods     = []string{DesyncFakeModRnd, DesyncFakeModRndSNI}
+ 	desyncFoolings     = []string{DesyncFoolingTTL, DesyncFoolingBadSum, DesyncFoolingBadSeq, DesyncFoolingMD5Sig}
+ 	desyncPointKinds   = []string{DesyncPointSNIStart, DesyncPointSNIMid, DesyncPointSNIEnd, DesyncPointMidSLD, DesyncPointSNIExt, DesyncPointExtStart}
+ 	desyncFakeSNIRegex = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`)
+@@ -75,6 +79,21 @@ type DesyncOptions struct {
+ 	FakeTTL uint8 `json:"fake_ttl,omitempty"`
+ 	// FakeSNI is the name the fake shows to the DPI. Absent = www.google.com.
+ 	FakeSNI string `json:"fake_sni,omitempty"`
++	// FakeMods makes the fake less like a copy of the real ClientHello (needs
++	// fooling). rnd overwrites the 32-byte random and the session id of the
++	// fake with random bytes; rndsni shows a random host name of the same
++	// length instead of fake_sni. The fake keeps the length of the piece it
++	// stands for (the real bytes take its place in the send queue), so the
++	// other tls_mod options of zapret (dupsid: the fake already carries the
++	// real session id; padencap) do not apply.
++	FakeMods []string `json:"fake_mods,omitempty" enum:"rnd,rndsni"`
++	// OOB sends one urgent (out-of-band) byte right after the first piece:
++	// a server that does not read urgent data inline drops the byte, a DPI
++	// that reads the stream sees a ClientHello with a stray byte in it. Linux
++	// and Android only (sendmsg MSG_OOB); a server that reads the byte
++	// inline breaks the connection, so it is a candidate for autotune, not a
++	// default.
++	OOB bool `json:"oob,omitempty"`
+ 	// PauseMinMS and PauseMaxMS bound the random pause after each segment but
+ 	// the last, in milliseconds. Only the minimum set means a fixed pause.
+ 	PauseMinMS uint16 `json:"pause_min_ms,omitempty"`
+@@ -187,6 +206,9 @@ func (o *DesyncOptions) EffectiveFakeTTL() int {
+ 	return int(o.FakeTTL)
+ }
+ 
++// HasFakeMod reports whether mod is among fake_mods.
++func (o *DesyncOptions) HasFakeMod(mod string) bool { return slices.Contains(o.FakeMods, mod) }
++
+ // EffectiveFakeSNI is fake_sni with its default.
+ func (o *DesyncOptions) EffectiveFakeSNI() string {
+ 	if o.FakeSNI == "" {
+@@ -210,7 +232,7 @@ func (o *DesyncOptions) Validate() error {
+ 	if o == nil {
+ 		return nil
+ 	}
+-	if len(o.Split) == 0 && !o.Disorder && o.Fooling == "" && o.FakeTTL == 0 && o.FakeSNI == "" && o.PauseMinMS == 0 && o.PauseMaxMS == 0 {
++	if len(o.Split) == 0 && !o.Disorder && o.Fooling == "" && o.FakeTTL == 0 && o.FakeSNI == "" && len(o.FakeMods) == 0 && !o.OOB && o.PauseMinMS == 0 && o.PauseMaxMS == 0 {
+ 		return E.New("empty `desync`: set `split`, `disorder`, `fooling` or a pause, or drop the object")
+ 	}
+ 	if len(o.Split) > DesyncMaxPoints {
+@@ -233,6 +255,24 @@ func (o *DesyncOptions) Validate() error {
+ 			return E.New("`desync.fake_sni` must be a host name like www.example.com, got ", strconv.Quote(o.FakeSNI))
+ 		}
+ 	}
++	if len(o.FakeMods) > 0 {
++		if o.Fooling == "" {
++			return E.New("`desync.fake_mods` needs `fooling`")
++		}
++		seen := map[string]bool{}
++		for _, mod := range o.FakeMods {
++			if !slices.Contains(desyncFakeMods, mod) {
++				return E.New("`desync.fake_mods` must be from ", strings.Join(desyncFakeMods, ", "), ", got ", strconv.Quote(mod))
++			}
++			if seen[mod] {
++				return E.New("`desync.fake_mods`: ", strconv.Quote(mod), " is listed twice")
++			}
++			seen[mod] = true
++		}
++		if seen[DesyncFakeModRndSNI] && o.FakeSNI != "" {
++			return E.New("`desync.fake_mods` rndsni replaces `fake_sni`: set one of them")
++		}
++	}
+ 	if o.PauseMaxMS != 0 && o.PauseMaxMS < o.PauseMinMS {
+ 		return E.New("`desync.pause_max_ms` (", o.PauseMaxMS, ") is below `pause_min_ms` (", o.PauseMinMS, ")")
+ 	}
+diff --git a/option/desync_test.go b/option/desync_test.go
+index ac4c2a1..e1996d9 100644
+--- a/option/desync_test.go
++++ b/option/desync_test.go
+@@ -131,3 +131,28 @@ func TestLXSniffGuardDecoyShape(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestDesyncFakeModsAndOOBValidate(t *testing.T) {
++	ok := []DesyncOptions{
++		{Fooling: DesyncFoolingTTL, FakeMods: []string{"rnd"}},
++		{Fooling: DesyncFoolingTTL, FakeMods: []string{"rnd", "rndsni"}},
++		{OOB: true},
++		{Split: DesyncPoints{"sni_mid"}, OOB: true, Fooling: DesyncFoolingTTL},
++	}
++	for i, o := range ok {
++		if err := o.Validate(); err != nil {
++			t.Errorf("case %d: %v", i, err)
++		}
++	}
++	bad := map[string]DesyncOptions{
++		"mods without fooling": {Split: DesyncPoints{"sni_mid"}, FakeMods: []string{"rnd"}},
++		"unknown mod":          {Fooling: DesyncFoolingTTL, FakeMods: []string{"dupsid"}},
++		"duplicate mod":        {Fooling: DesyncFoolingTTL, FakeMods: []string{"rnd", "rnd"}},
++		"rndsni with fake_sni": {Fooling: DesyncFoolingTTL, FakeSNI: "www.example.com", FakeMods: []string{"rndsni"}},
++	}
++	for name, o := range bad {
++		if err := o.Validate(); err == nil {
++			t.Errorf("%s: no error", name)
++		}
++	}
++}

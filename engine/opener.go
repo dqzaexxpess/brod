@@ -21,7 +21,11 @@ const (
 	OpenerAuto   = "auto"    // приманка включается после сбоя: быстрый отказ рукопожатия повторяется с приманкой, при успехе путь запоминается (до перезапуска)
 	OpenerAutoV2 = "auto_v2" // как auto, но приманка другого вида: датаграмма 1200 байт, похожая на Initial QUIC версии 2 (метод движка decoy_quic_v2)
 	OpenerOnV2   = "on_v2"   // как on, с той же приманкой v2
-	OpenerOn     = "on"      // приманка перед каждым рукопожатием QUIC на прямом пути; при сбое с ней движок один раз повторяет без неё и запоминает результат
+	// OpenerAutoInit и OpenerOnInit: приманка — настоящий защищённый Initial QUIC v1 с безобидным именем в ClientHello (метод движка decoy_quic_initial, патч 0018):
+	// DPI, который расшифровывает Initial, читает чужое имя; сервер отбрасывает пакет (соединения с таким id у него нет). Идея fake_quic из zapret2
+	OpenerAutoInit = "auto_init"
+	OpenerOnInit   = "on_init"
+	OpenerOn       = "on" // приманка перед каждым рукопожатием QUIC на прямом пути; при сбое с ней движок один раз повторяет без неё и запоминает результат
 )
 
 // openerTypes — типы узлов, которые охраняет Opener: те, чьё рукопожатие идёт поверх QUIC. hysteria2 с Salamander не берём: его первый пакет
@@ -33,7 +37,7 @@ func NormalizeOpener(v string) (mode string, ok bool) {
 	switch s := strings.ToLower(strings.TrimSpace(v)); s {
 	case "", OpenerOff:
 		return OpenerOff, true
-	case OpenerAuto, OpenerOn, OpenerAutoV2, OpenerOnV2:
+	case OpenerAuto, OpenerOn, OpenerAutoV2, OpenerOnV2, OpenerAutoInit, OpenerOnInit:
 		return s, true
 	}
 	return "", false
@@ -44,6 +48,7 @@ const (
 	OpenerMaxCount = 8    // quic.decoy_count: 1..8
 	OpenerMinLen   = 32   // quic.decoy_length: 32..1472 (только у методов v2)
 	OpenerMaxLen   = 1472 // самая длинная датаграмма, помещающаяся в MTU 1500 по IPv4
+	OpenerMinInit  = 1200 // quic.decoy_length у decoy_quic_initial: клиентский Initial не короче 1200 байт (RFC 9000 §14.1)
 )
 
 // OpenerOptions — режим Opener и форма приманки. Нули в Count, Length и TTL — поведение движка по умолчанию (одна датаграмма,
@@ -57,6 +62,11 @@ type OpenerOptions struct {
 
 func (o OpenerOptions) v2() bool { return o.Mode == OpenerAutoV2 || o.Mode == OpenerOnV2 }
 
+func (o OpenerOptions) initial() bool { return o.Mode == OpenerAutoInit || o.Mode == OpenerOnInit }
+
+// HasLength: режим, у которого приманка имеет длину (v2 и настоящий Initial).
+func (o OpenerOptions) HasLength() bool { return o.v2() || o.initial() }
+
 // OpenerLXBlock возвращает значение корневого ключа lx конфига движка для режима mode, либо nil (off и незнакомое значение).
 func OpenerLXBlock(mode string) map[string]any { return OpenerLXBlockOpts(OpenerOptions{Mode: mode}) }
 
@@ -67,9 +77,12 @@ func OpenerLXBlockOpts(o OpenerOptions) map[string]any {
 	if o.v2() {
 		quic["method"] = "decoy_quic_v2"
 	}
+	if o.initial() {
+		quic["method"] = "decoy_quic_initial"
+	}
 	switch o.Mode {
-	case OpenerAuto, OpenerAutoV2:
-	case OpenerOn, OpenerOnV2:
+	case OpenerAuto, OpenerAutoV2, OpenerAutoInit:
+	case OpenerOn, OpenerOnV2, OpenerOnInit:
 		// прямой путь сразу «подозрительный» (приманка с первой попытки); остальные пути (через цепочку) по умолчанию тоже подозрительные
 		quic["detour_type"] = map[string]any{"direct": "suspect"}
 	default:
@@ -78,7 +91,11 @@ func OpenerLXBlockOpts(o OpenerOptions) map[string]any {
 	if o.Count >= 1 && o.Count <= OpenerMaxCount {
 		quic["decoy_count"] = o.Count
 	}
-	if o.v2() && o.Length >= OpenerMinLen && o.Length <= OpenerMaxLen {
+	minLen := OpenerMinLen
+	if o.initial() {
+		minLen = OpenerMinInit
+	}
+	if o.HasLength() && o.Length >= minLen && o.Length <= OpenerMaxLen {
 		quic["decoy_length"] = o.Length
 	}
 	if o.TTL >= 1 && o.TTL <= 255 {

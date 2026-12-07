@@ -128,6 +128,7 @@ class _SettingsPageState extends State<SettingsPage> {
       const SearchEntry('Автоподключение VPN', 'connection', 'запуск после перезагрузки включать сам постоянный vpn always-on автозапуск vpn', id: 'autoconnect'),
       const SearchEntry('Если выход перестал отвечать', 'connection', 'автозамена узла переключать сам предложить сменить деградация сбой узел умер автопереключение', id: 'degrade'),
       const SearchEntry('Не переключаться автоматически на узлы в России', 'connection', 'россия рф ru российский узел автопереключение автозамена выход в россии не выбирать автоматически', id: 'avoidru'),
+      const SearchEntry('Только зарубежные узлы', 'connection', 'зарубеж россия украина белоруссия беларусь ru ua by скрыть узлы страны фильтр чистый зарубеж', id: 'foreignonly'),
       const SearchEntry('Киллсвитч', 'connection', 'защита от утечек блокировка интернета без vpn kill switch утечка обрыв', id: 'killswitch'),
       if (android) const SearchEntry('Работа в фоне', 'connection', 'батарея экономия энергии оптимизация не убивать приложение фон не выгружать', id: 'battery'),
       const SearchEntry('Правила маршрутизации', 'routing', 'что через vpn напрямую блокировать профили домены маршруты split правила', id: 'rules', page: true),
@@ -429,6 +430,13 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('Выход в России не открывает заблокированное, поэтому автоматика такие узлы не выбирает; выбрать вручную можно всегда'),
             value: m.avoidRu,
             onChanged: (v) => m.setSetting('connect.avoid_ru', v ? '1' : '0'),
+          )),
+          hl('foreignonly', SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Только зарубежные узлы'),
+            subtitle: const Text('Узлы с выходом в России, Украине и Белоруссии не показываются в списке и не выбираются автоматикой. Страна известна только у проверенных узлов; свои серверы и избранные остаются'),
+            value: m.foreignOnly,
+            onChanged: (v) => m.setSetting('nodes.foreign_only', v ? '1' : '0'),
           )),
           const SizedBox(height: 16),
           hl('killswitch', title('Защита от утечек')),
@@ -871,6 +879,8 @@ String quicModeLabel(String mode) => switch (mode) {
       'on' => 'включён',
       'auto_v2' => 'авто v2',
       'on_v2' => 'включён v2',
+      'auto_init' => 'авто Initial',
+      'on_init' => 'включён Initial',
       _ => 'выключен',
     };
 
@@ -901,6 +911,7 @@ class _QuicOpenerTile extends StatelessWidget {
       'auto' => 'Приманка включается сама: после сбоя рукопожатия оно повторяется с приманкой, и если вышло, путь запоминается до перезапуска VPN.',
       'on' => 'Приманка перед каждым рукопожатием QUIC; если с ней сбой, один раз пробуется без неё.',
       'auto_v2' || 'on_v2' => 'Приманка другого вида: пакет 1200 байт, похожий на QUIC версии 2. Подходит, если сеть режет только QUIC v1 (по версии в заголовке). Включайте после того, как обычная приманка не помогла.',
+      'auto_init' || 'on_init' => 'Приманка — настоящий QUIC-пакет Initial с безобидным именем сайта внутри. Если сеть расшифровывает первый пакет и читает имя, она увидит чужое; сервер пакет отбросит. Включайте после обычных приманок, если они не помогли; результат лучше проверить замером на своей сети.',
       _ => 'Выключено: узлы работают как обычно.',
     };
     return Column(
@@ -923,6 +934,8 @@ class _QuicOpenerTile extends StatelessWidget {
             ButtonSegment(value: 'on', label: _SegLabel('Вкл')),
             ButtonSegment(value: 'auto_v2', label: _SegLabel('Авто v2')),
             ButtonSegment(value: 'on_v2', label: _SegLabel('Вкл v2')),
+            ButtonSegment(value: 'auto_init', label: _SegLabel('Авто Initial')),
+            ButtonSegment(value: 'on_init', label: _SegLabel('Вкл Initial')),
           ],
           selected: {mode},
           onSelectionChanged: (s) => model.setSetting('quic.opener', s.first),

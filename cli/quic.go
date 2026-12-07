@@ -43,7 +43,7 @@ func (a *app) quicTest(args []string) error {
 	fs.SetOutput(a.env.Err)
 	node := fs.String("node", "", "узел (ID или префикс; hysteria2 без Salamander или tuic); по умолчанию подбираются сами")
 	all := fs.Bool("all", false, "все подходящие узлы (до 8)")
-	modes := fs.String("modes", "", "варианты через запятую: режим[:cN][:lN][:tN], режим — off|on|on_v2|auto|auto_v2; c — число приманок, l — длина v2, t — TTL; по умолчанию набор из 10 вариантов")
+	modes := fs.String("modes", "", "варианты через запятую: режим[:cN][:lN][:tN], режим — off|on|on_v2|on_init|auto|auto_v2|auto_init; c — число приманок, l — длина v2, t — TTL; по умолчанию набор из 10 вариантов")
 	repeats := fs.Int("repeats", 0, "попыток на вариант и узел (по умолчанию 2, не больше 5)")
 	timeout := fs.Int("timeout", 0, "предел одной попытки, секунд (по умолчанию 6, от 2 до 30)")
 	nodes := fs.Int("nodes", 0, "сколько узлов брать при автовыборе (по умолчанию 2)")

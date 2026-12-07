@@ -2,6 +2,8 @@ package dev.godbtw.brod
 
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.provider.Settings
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -25,6 +27,11 @@ object DeviceInfo {
         sb.append('\n')
         sb.append("Оболочка (свойства системы): ${shell()}\n")
         sb.append("Язык: ${Locale.getDefault()}, часовой пояс: ${TimeZone.getDefault().id}\n")
+        try {
+            app(ctx, sb)
+        } catch (e: Exception) {
+            sb.append("Приложение: недоступно (${e.javaClass.simpleName})\n")
+        }
         try {
             power(ctx, sb)
         } catch (e: Exception) {
@@ -53,6 +60,26 @@ object DeviceInfo {
         if (found.isEmpty()) "признаков нет" else found.joinToString("; ")
     } catch (e: Exception) {
         "недоступно (${e.javaClass.simpleName})"
+    }
+
+    /** Версия, разрешения, системный VPN и экономия трафика: то, что чаще всего объясняет «VPN сам выключился» и «не работают правила по Wi-Fi». */
+    private fun app(ctx: Context, sb: StringBuilder) {
+        val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        @Suppress("DEPRECATION") val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+        val perms = listOf("android.permission.POST_NOTIFICATIONS", "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_BACKGROUND_LOCATION",
+            "android.permission.QUERY_ALL_PACKAGES", "android.permission.REQUEST_INSTALL_PACKAGES").map { p ->
+            p.substringAfterLast('.') + "=" + (ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED)
+        }
+        sb.append("Приложение: версия ${pi.versionName} (код $code), ABI: ${Build.SUPPORTED_ABIS.joinToString()}\n")
+        sb.append("Разрешения: ${perms.joinToString(", ")}\n")
+        // «Постоянный VPN» и блокировка без VPN: читается без особых прав на большинстве прошивок; имя пакета не выдаётся, только совпадение с нашим
+        val alwaysOn = try { Settings.Secure.getString(ctx.contentResolver, "always_on_vpn_app") } catch (e: Exception) { null }
+        val lockdown = try { Settings.Secure.getInt(ctx.contentResolver, "always_on_vpn_lockdown", 0) } catch (e: Exception) { 0 }
+        sb.append("Постоянный VPN: ${if (alwaysOn == null) "не задан или недоступно" else if (alwaysOn == ctx.packageName) "Brod" else "другое приложение"}, блокировка без VPN: ${lockdown == 1}\n")
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        if (Build.VERSION.SDK_INT >= 24) sb.append("Экономия трафика (Data Saver): ${when (cm.restrictBackgroundStatus) { 1 -> "выключена"; 2 -> "включена, приложению разрешён фон"; 3 -> "включена, фон запрещён"; else -> "неизвестно" }}\n")
+        val dm = ctx.resources.displayMetrics
+        sb.append("Экран: ${dm.widthPixels}x${dm.heightPixels}, плотность ${dm.densityDpi}, масштаб шрифта ${ctx.resources.configuration.fontScale}\n")
     }
 
     private fun power(ctx: Context, sb: StringBuilder) {

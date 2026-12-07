@@ -168,7 +168,7 @@ func (c *Core) countryCandidates(cc string, now time.Time) ([]store.NodeRec, err
 	hide := c.hideInsecure()
 	var recs []store.NodeRec
 	for i := 0; i < len(ids); i += 500 {
-		rs, err := c.st.Nodes(store.NodeFilter{IDs: ids[i:min(i+500, len(ids))], OnlyPresent: true, HideInsecure: hide})
+		rs, err := c.st.Nodes(store.NodeFilter{IDs: ids[i:min(i+500, len(ids))], OnlyPresent: true, HideInsecure: hide, ExcludeCountries: c.excludeCountries()})
 		if err != nil {
 			return nil, err
 		}

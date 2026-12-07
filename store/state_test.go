@@ -624,3 +624,41 @@ func TestEvictNodesCapsTotal(t *testing.T) {
 		t.Fatalf("защищённые не удаляются: %d %v", n, err)
 	}
 }
+
+// «Только зарубеж»: узлы с выходом в RU/UA/BY скрываются; узлы без сведений о стране, избранные и свои остаются.
+func TestNodesExcludeCountries(t *testing.T) {
+	s, _ := open(t)
+	defer s.Close()
+	t0 := time.Unix(1893456000, 0)
+	id := map[string]string{}
+	for _, k := range []string{"ru", "de", "unknown", "ru-fav", "ua", "by"} {
+		r := rec(k, "vless")
+		id[k] = r.ID
+		_ = s.UpsertNodes("A", 1, []NodeRec{r}, t0)
+	}
+	own := rec("own-ru", "vless")
+	id["own-ru"] = own.ID
+	_ = s.UpsertNodes(OwnSource, 1, []NodeRec{own}, t0)
+	for k, cc := range map[string]string{"ru": "RU", "de": "DE", "ru-fav": "ru", "ua": "UA", "by": "BY", "own-ru": "RU"} {
+		_ = s.PutExitInfo(ExitInfoRec{Node: id[k], IP: "203.0.113.1", Country: cc, At: t0})
+	}
+	_ = s.SetNodeFlag(id["ru-fav"], FlagFavorite, true)
+	recs, err := s.Nodes(NodeFilter{ExcludeCountries: []string{"RU", "UA", "BY"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, r := range recs {
+		got[r.ID] = true
+	}
+	for _, k := range []string{"de", "unknown", "ru-fav", "own-ru"} {
+		if !got[id[k]] {
+			t.Errorf("узел %s скрыт, а не должен", k)
+		}
+	}
+	for _, k := range []string{"ru", "ua", "by"} {
+		if got[id[k]] {
+			t.Errorf("узел %s показан, а должен быть скрыт", k)
+		}
+	}
+}

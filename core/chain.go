@@ -237,8 +237,8 @@ func (c *Core) AddChain(name string, hopIDs []string, initiator string) (string,
 	if err := c.st.UpsertNodes(store.OwnSource, now.UnixNano(), []store.NodeRec{rec}, now); err != nil {
 		return "", err
 	}
-	_ = c.st.SetNodeFlag(id, store.FlagPinned, true)
-	_ = c.st.SetNodeFlag(id, store.FlagFavorite, true)
+	warnFlag(c.st.SetNodeFlag(id, store.FlagPinned, true))
+	warnFlag(c.st.SetNodeFlag(id, store.FlagFavorite, true))
 	if label := strings.TrimSpace(name); label != "" {
 		if err := c.SetNodeLabel(id, label, initiator); err != nil {
 			return id, err

@@ -297,3 +297,43 @@ func TestDesyncProbeConfigDNSPort(t *testing.T) {
 		t.Fatal("прокси вне Android")
 	}
 }
+
+// Профиль, подобранный для сети, запоминается и при возвращении в сеть записывается в правило; в сети без записи правило не меняется.
+func TestDesyncMemoPerNetwork(t *testing.T) {
+	netID := "wifi:192.168.1.1"
+	c := startCore(t, t.TempDir())
+	c.cfg.NetID = func() string { return netID }
+	home := DesyncRule{Profile: DesyncAuto, Preset: "split-sni"}
+	if _, _, err := c.applyDesyncRule(home, "test"); err != nil {
+		t.Fatal(err)
+	}
+	c.rememberDesync(home)
+	if got, ok := c.rememberedDesync(netID); !ok || got.Preset != "split-sni" {
+		t.Fatalf("профиль сети не запомнен: %+v %v", got, ok)
+	}
+	if _, ok := c.rememberedDesync("cell:25060"); ok {
+		t.Fatal("у другой сети записи быть не должно")
+	}
+	// мобильная сеть: подобран другой профиль
+	netID = "cell:25060"
+	cell := DesyncRule{Profile: DesyncAuto, Preset: "disorder-midsld"}
+	if _, _, err := c.applyDesyncRule(cell, "test"); err != nil {
+		t.Fatal(err)
+	}
+	c.rememberDesync(cell)
+	// вернулись на Wi-Fi: правило снова с домашним профилем
+	netID = "wifi:192.168.1.1"
+	c.applyRememberedDesync(netID)
+	if cur, ok := c.currentDesyncRule(); !ok || cur.Preset != "split-sni" {
+		t.Fatalf("после возврата в сеть правило: %+v %v", cur, ok)
+	}
+	// сеть без записи: правило остаётся прежним
+	c.applyRememberedDesync("wifi:10.0.0.1")
+	if cur, _ := c.currentDesyncRule(); cur.Preset != "split-sni" {
+		t.Fatalf("в сети без записи правило изменилось: %+v", cur)
+	}
+	// ключ не содержит адреса шлюза
+	if k := desyncMemoKey(netID); strings.Contains(k, "192") {
+		t.Fatalf("адрес в ключе: %s", k)
+	}
+}

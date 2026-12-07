@@ -368,6 +368,7 @@ func (c *Core) Start(ctx context.Context) error {
 	ctx, c.cancel = context.WithCancel(ctx)
 	c.baseCtx = ctx
 	c.startedAt = c.cfg.Now()
+	c.warpRestoreDown()
 	c.netMu.Lock()
 	c.lastNet, c.lastRawNet = c.netKey(), c.cfg.NetID()
 	c.netMu.Unlock()

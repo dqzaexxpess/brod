@@ -118,6 +118,8 @@ func TestOpenerDecoyShapeOnTheWire(t *testing.T) {
 		{OpenerOptions{Mode: OpenerOnV2, Count: 3, Length: 600}, 3, 600},
 		{OpenerOptions{Mode: OpenerOnV2, Length: 1000, TTL: 4}, 1, 1000},
 		{OpenerOptions{Mode: OpenerOn, Count: 2}, 2, 1},
+		{OpenerOptions{Mode: OpenerOnInit, Count: 2}, 2, 1200},
+		{OpenerOptions{Mode: OpenerOnInit, Length: 1300, TTL: 4}, 1, 1300},
 	} {
 		t.Run(tc.o.String(), func(t *testing.T) {
 			cfg, _ := json.Marshal(OpenerTestConfig(nil, tc.o))
@@ -151,6 +153,9 @@ func TestOpenerDecoyShapeOnTheWire(t *testing.T) {
 					if tc.o.Mode == OpenerOnV2 && (d[0]&0xf0 != 0xd0 || d[1] != 0x6b || d[4] != 0xcf) {
 						t.Fatalf("приманка %d не похожа на Initial QUIC v2: % x", i, d[:6])
 					}
+					if tc.o.Mode == OpenerOnInit && (d[0]&0xc0 != 0xc0 || d[1] != 0 || d[2] != 0 || d[3] != 0 || d[4] != 1) {
+						t.Fatalf("приманка %d не похожа на Initial QUIC v1: % x", i, d[:6])
+					}
 					if tc.o.Mode == OpenerOn && d[0] != 0 {
 						t.Fatalf("приманка %d: %#x вместо нулевого байта", i, d[0])
 					}
@@ -167,5 +172,23 @@ func TestOpenerDecoyShapeOnTheWire(t *testing.T) {
 				t.Fatal("после приманок не пришёл QUIC Initial")
 			}
 		})
+	}
+}
+
+func TestOpenerInitModes(t *testing.T) {
+	j := func(o OpenerOptions) string { b, _ := json.Marshal(OpenerLXBlockOpts(o)); return string(b) }
+	if got := j(OpenerOptions{Mode: OpenerOnInit, Length: 1300}); !strings.Contains(got, `"method":"decoy_quic_initial"`) || !strings.Contains(got, `"decoy_length":1300`) {
+		t.Fatalf("on_init: %s", got)
+	}
+	// у настоящего Initial длина не меньше 1200: меньшая отбрасывается, конфиг остаётся собираемым
+	if got := j(OpenerOptions{Mode: OpenerOnInit, Length: 600}); strings.Contains(got, "decoy_length") {
+		t.Fatalf("длина 600 у on_init попала в конфиг: %s", got)
+	}
+	if _, err := ParseOpenerVariant("on_init:l600"); err == nil {
+		t.Fatal("on_init:l600 должен отклоняться")
+	}
+	o, err := ParseOpenerVariant("auto_init:c2:l1252:t4")
+	if err != nil || o.String() != "auto_init:c2:l1252:t4" {
+		t.Fatalf("auto_init: %v %v", o, err)
 	}
 }

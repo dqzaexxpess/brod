@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -312,5 +314,35 @@ func TestReportFindingsLocalProxyDown(t *testing.T) {
 	r.DNS = append(r.DNS, dnsRows("doh-1.1.1.1", known, true, "public")...)
 	if f := reportFindings(&r); reportHas(f, "Локальный DNS-прокси") {
 		t.Errorf("прокси работает, а вывод есть: %v", f)
+	}
+}
+
+// Расширенные разделы (события, журнал, настройки с адресами) читаются из отчёта и не выдают адреса, имена и секреты.
+func TestBuildReportExtSectionsAndNoLeak(t *testing.T) {
+	dir := t.TempDir()
+	c := newCore(t, dir)
+	t.Cleanup(func() { c.Close() })
+	_, _ = c.st.AddEvent(store.Event{Kind: "switch", Initiator: "auto", Detail: "узел 203.0.113.77 secret-host.example.org id 11111111-2222-3333-4444-555555555555"})
+	_ = os.WriteFile(filepath.Join(dir, "brodd.log"), []byte("INFO dial tcp 198.51.100.9:443: timeout\n"), 0o600)
+	_ = c.st.SetSetting(SetDNSServers, "10.77.88.99")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	r, err := c.BuildReport(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Ext == nil || len(r.Ext.Events) == 0 || len(r.Ext.Log) == 0 || r.Ext.Runtime.Go == "" {
+		t.Fatalf("расширенные разделы пусты: %+v", r.Ext)
+	}
+	all := r.Text() + string(r.JSON())
+	for _, leak := range []string{"203.0.113.77", "198.51.100.9", "10.77.88.99", "secret-host", "11111111-2222-3333-4444-555555555555"} {
+		if strings.Contains(all, leak) {
+			t.Errorf("в отчёте %q", leak)
+		}
+	}
+	for _, want := range []string{"== Процесс и хост ==", "== WARP подробно ==", "== Последние события", "== Хвост журнала ядра =="} {
+		if !strings.Contains(r.Text(), want) {
+			t.Errorf("в тексте нет раздела %q", want)
+		}
 	}
 }

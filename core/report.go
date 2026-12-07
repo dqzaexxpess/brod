@@ -134,9 +134,10 @@ type Report struct {
 	// OtherVPNPassive — все найденные чужие адаптеры не держат лучший маршрут по умолчанию и трафик не перехватывают (Radmin VPN и т. п.).
 	OtherVPNPassive bool `json:"other_vpn_passive,omitempty"`
 	// OtherVPNActive — из найденных только те, что перехватывают трафик (для вывода-предупреждения: пассивный Radmin рядом с Throne в него не входит).
-	OtherVPNActive []string `json:"other_vpn_active,omitempty"`
-	Findings       []string `json:"findings"`
-	Partial        []string `json:"partial,omitempty"` // этапы, не уложившиеся в потолок или упавшие
+	OtherVPNActive []string   `json:"other_vpn_active,omitempty"`
+	Findings       []string   `json:"findings"`
+	Ext            *ReportExt `json:"ext,omitempty"`     // расширенные разделы для разбора проблем (reportext.go)
+	Partial        []string   `json:"partial,omitempty"` // этапы, не уложившиеся в потолок или упавшие
 
 	ads    []netAdapter      // адаптеры на момент отчёта (наружу не выходят)
 	mask   map[string]string // настоящие имена узлов → метки; наружу не выходит
@@ -280,6 +281,8 @@ func (c *Core) BuildReport(ctx context.Context, stage func(string)) (*Report, er
 	stage("связь")
 	budget(15*time.Second, func(x context.Context) { c.reportConn(x, r) })
 
+	stage("состояние и журнал")
+	c.reportExt(ctx, r)
 	r.scrub()
 	r.Findings = reportFindings(r)
 	r.TookMs = time.Since(start).Milliseconds()
@@ -1038,6 +1041,7 @@ func (r *Report) Text() string {
 	for _, s := range r.Samples {
 		fmt.Fprintf(&b, "%-10s домен=%-5v %-8s ok=%-5v %-14s %5d мс %s\n", s.Proto, s.Domain, s.Mode, s.OK, s.Class, s.Ms, s.Detail)
 	}
+	r.Ext.text(&b)
 	return b.String()
 }
 

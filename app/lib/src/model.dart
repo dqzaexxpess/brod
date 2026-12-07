@@ -833,17 +833,18 @@ class AppModel extends ChangeNotifier {
   bool get proxyLanOn => settings['proxy.lan'] == '1'; // раздача прокси в локальную сеть, по умолчанию выключена
   bool get fakeipOn => settings['dns.fakeip'] == '1'; // «Быстрый DNS» (эксперимент), по умолчанию выключен
   /// QUIC Opener (пакет-приманка перед QUIC): off | auto | on, по умолчанию off.
-  String get quicOpener => const {'auto', 'on', 'auto_v2', 'on_v2'}.contains(settings['quic.opener']) ? settings['quic.opener']! : 'off';
+  String get quicOpener => const {'auto', 'on', 'auto_v2', 'on_v2', 'auto_init', 'on_init'}.contains(settings['quic.opener']) ? settings['quic.opener']! : 'off';
   /// Текущий вариант Opener в записи демона (режим[:cN][:lN][:tN]); по нему видно, применён ли лучший вариант замера.
   String get quicVariant {
     final mode = quicOpener;
     if (mode == 'off') return 'off';
     int n(String k) => int.tryParse(settings[k] ?? '') ?? 0;
     final c = n('quic.opener_count'), l = n('quic.opener_len'), t = n('quic.opener_ttl');
-    return mode + (c > 0 ? ':c$c' : '') + (l > 0 && mode.endsWith('_v2') ? ':l$l' : '') + (t > 0 ? ':t$t' : '');
+    return mode + (c > 0 ? ':c$c' : '') + (l > 0 && (mode.endsWith('_v2') || mode.endsWith('_init')) ? ':l$l' : '') + (t > 0 ? ':t$t' : '');
   }
 
   bool get avoidRu => settings['connect.avoid_ru'] != '0'; // не переключаться автоматически на узлы в России; по умолчанию включено
+  bool get foreignOnly => settings['nodes.foreign_only'] == '1'; // скрыть узлы с выходом в России, Украине и Белоруссии
   String get degradeAction => settings['degrade.action'] ?? 'notify';
   String get notifyLevel => settings['notify.level'] ?? 'important';
 
@@ -1140,14 +1141,14 @@ class AppModel extends ChangeNotifier {
     try {
       await api.putSetting('warp.transport', transport);
       toast = transport == 'masque' ? 'WARP работает через MASQUE' : 'WARP работает через WireGuard';
-      await refresh();
+      await Future.wait([refresh(), loadWarp()]); // два независимых запроса к демону: по очереди на мобильной сети это лишние секунды
     } on ApiException catch (e) {
       _fail(e.message);
     } catch (e) {
       _fail('$e');
     }
     masqueSwitching = false;
-    await loadWarp();
+    _notify();
   }
 
   /// Заводит отдельное MASQUE-устройство (WireGuard-аккаунт остаётся). Транспорт не переключается.

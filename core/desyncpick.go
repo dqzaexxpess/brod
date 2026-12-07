@@ -118,6 +118,11 @@ var desyncVariants = []struct {
 	{"split-sni", "split-1", "Разрез после первого байта записи", func(r *DesyncRule) { r.Split = []string{"1", "sni_mid"} }},
 	{"disorder-midsld", "disorder-midsld-ttl3", "Первый кусок позже второго, TTL куска 3", func(r *DesyncRule) { r.FakeTTL = 3 }},
 	{"disorder-midsld", "disorder-midsld-ttl8", "Первый кусок позже второго, TTL куска 8", func(r *DesyncRule) { r.FakeTTL = 8 }},
+	{"fake-ttl", "fake-ttl-2", "Ложный ClientHello с TTL 2, затем разрез", func(r *DesyncRule) { r.FakeTTL = 2 }},
+	{"fake-ttl", "fake-ttl-5", "Ложный ClientHello с TTL 5, затем разрез", func(r *DesyncRule) { r.FakeTTL = 5 }},
+	{"fake-ttl", "fake-ttl-6", "Ложный ClientHello с TTL 6, затем разрез", func(r *DesyncRule) { r.FakeTTL = 6 }},
+	{"fake-ttl", "fake-ttl-10", "Ложный ClientHello с TTL 10, затем разрез", func(r *DesyncRule) { r.FakeTTL = 10 }},
+	{"fake-ttl", "fake-ttl-12", "Ложный ClientHello с TTL 12, затем разрез", func(r *DesyncRule) { r.FakeTTL = 12 }},
 	{"fake-ttl", "fake-ttl-3", "Ложный ClientHello с TTL 3, затем разрез", func(r *DesyncRule) { r.FakeTTL = 3 }},
 	{"fake-ttl", "fake-ttl-8", "Ложный ClientHello с TTL 8, затем разрез", func(r *DesyncRule) { r.FakeTTL = 8 }},
 }
@@ -469,6 +474,7 @@ func (c *Core) DesyncPick(ctx context.Context, req DesyncPickReq, initiator stri
 		if err != nil {
 			return resp, err
 		}
+		c.rememberDesync(*resp.Best.Rule)
 		resp.Applied, resp.RuleID = true, id
 		if note != "" {
 			resp.Note = strings.TrimSpace(resp.Note + " " + note)

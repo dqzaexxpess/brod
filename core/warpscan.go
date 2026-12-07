@@ -447,6 +447,18 @@ func preapplyWarpProfile(st *store.Store, cfg Config) {
 	}
 	if p, ok := rememberedWarpProfileIn(st, raw); ok {
 		writeWarpProfile(st, p)
+		return
+	}
+	// у этой сети профиля нет: подобранный под другую сеть (на мобильной по белым спискам, на Wi-Fi дома) здесь не годится, возвращаемся к умолчанию
+	if v, _, _ := st.Setting(SetWarpProfileSource); v == "auto" {
+		clearWarpProfile(st)
+	}
+}
+
+// clearWarpProfile стирает значения warp.*, записанные подбором или автоматикой (ручные параметры не трогает: у них источник пуст).
+func clearWarpProfile(st *store.Store) {
+	for _, k := range []string{SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, SetWarpMaskHost, SetWarpBrowser, SetWarpProfileSource} {
+		_ = st.SetSetting(k, "")
 	}
 }
 
@@ -481,6 +493,10 @@ func (c *Core) ResetWarpProfile() {
 
 // Настройка warp.auto: подбирать профиль под сеть сам (по умолчанию включено).
 const SetWarpAuto = "warp.auto"
+
+// SetWarpAutoOffByMode: автоподбор выключило приложение при выборе режима «WireGuard» (1), а не пользователь; при возврате на AmneziaWG
+// приложение включает его обратно.
+const SetWarpAutoOffByMode = "warp.auto_off_by_mode"
 
 func (c *Core) warpAutoOn() bool {
 	v, ok, _ := c.st.Setting(SetWarpAuto)
@@ -538,6 +554,11 @@ func (c *Core) warpAutoLoop(ctx context.Context) {
 		if !warpNetUsable(raw) {
 			continue
 		}
+		// белые списки оператора и сеть без выхода: до Cloudflare не доберётся ни один профиль. Подбор и сброс запомненного профиля здесь только
+		// пересоздавали бы ядро по кругу (замер 05.12: подбор 2 минуты, новый профиль молчит, сброс через 10 минут, снова подбор)
+		if m := c.NetMode(); m == NetModeWhitelist || m == NetModeOffline {
+			continue
+		}
 		netChanged := false
 		if raw != lastNet {
 			if raw != pendingNet {
@@ -562,10 +583,15 @@ func (c *Core) warpAutoLoop(ctx context.Context) {
 			}
 			// запомненный профиль не отвечает уже давно: без этого он держался бы за сетью вечно (на нём WARP не заработает, а подбор для сети
 			// с запомненным профилем не запускается). Забываем его и возвращаем умолчания
-			log.Printf("WARP: запомненный профиль %s не отвечает %s, возврат к умолчанию", p, warpRememberedBadAfter)
+			log.Printf("WARP: запомненный профиль %s не отвечает %s, возврат к умолчанию", p, c.warpBadAfter())
 			_ = c.st.SetSetting(warpNetKey(raw), "")
 			c.ResetWarpProfile()
 			return // ядро пересоздаётся
+		}
+		if netChanged && c.warpProfileFromOtherNet() {
+			log.Printf("WARP: для этой сети профиля нет, подобранный под прежнюю сеть сброшен к умолчанию")
+			c.ResetWarpProfile()
+			return // ядро пересоздаётся с умолчаниями; при провале подбор начнётся в новом цикле
 		}
 		if netChanged && c.warpRestartForNet() {
 			return
@@ -584,8 +610,32 @@ func (c *Core) warpAutoLoop(ctx context.Context) {
 	}
 }
 
+// warpProfileFromOtherNet: действующий профиль записан автоматикой (подбором под другую сеть), а не задан пользователем.
+func (c *Core) warpProfileFromOtherNet() bool {
+	v, _, _ := c.st.Setting(SetWarpProfileSource)
+	return v == "auto"
+}
+
 // warpRememberedBadAfter: сколько WARP должен быть признан упавшим, чтобы запомненный для сети профиль считался негодным.
 const warpRememberedBadAfter = 10 * time.Minute
+
+// После ручной смены транспорта (warp.transport) профиль, запомненный под прежний транспорт, мог остаться негодным для нового: ждать его десять
+// минут незачем (замер 06.12: на этом Wi-Fi WireGuard не отвечал, подбор не начинался). В течение warpManualWindow срок сокращён до warpRememberedBadAfterManual.
+const (
+	warpManualAtKey              = "warp.manual_at"
+	warpManualWindow             = 30 * time.Minute
+	warpRememberedBadAfterManual = 3 * time.Minute
+)
+
+// warpBadAfter: срок, после которого упавший WARP делает запомненный профиль негодным.
+func (c *Core) warpBadAfter() time.Duration {
+	if v, ok, _ := c.st.Setting(warpManualAtKey); ok {
+		if sec, err := strconv.ParseInt(v, 10, 64); err == nil && time.Since(time.Unix(sec, 0)) < warpManualWindow {
+			return warpRememberedBadAfterManual
+		}
+	}
+	return warpRememberedBadAfter
+}
 
 // warpRememberedBad: WARP на действующем профиле признан упавшим и не отвечает дольше warpRememberedBadAfter.
 func (c *Core) warpRememberedBad() bool {
@@ -595,7 +645,7 @@ func (c *Core) warpRememberedBad() bool {
 	warpMemo.Lock()
 	r := warpMemo.m[c.warpMemoKey()]
 	warpMemo.Unlock()
-	return !r.downAt.IsZero() && time.Since(r.downAt) >= warpRememberedBadAfter && !r.okAt.After(r.downAt)
+	return !r.downAt.IsZero() && time.Since(r.downAt) >= c.warpBadAfter() && !r.okAt.After(r.downAt)
 }
 
 // warpTriedKey — ключ настройки со временем последнего подбора для сети (в базе только хэш идентификатора: он содержит адрес шлюза).

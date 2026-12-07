@@ -1,8 +1,56 @@
 # История изменений / Changelog
 
-Полный список изменений 0.5.0 (русский, затем English). Короткое описание выпуска: страница релиза. Прежние версии: [Releases](https://github.com/dqzaexxpess/brod/releases).
+Полный список изменений 0.5.1 (русский, затем English). Короткое описание выпуска: страница релиза. Прежние версии: [Releases](https://github.com/dqzaexxpess/brod/releases).
 
-Full list of changes in 0.5.0 (Russian first, English below). Short summary: release page. Earlier versions: [Releases](https://github.com/dqzaexxpess/brod/releases).
+Full list of changes in 0.5.1 (Russian first, English below). Short summary: release page. Earlier versions: [Releases](https://github.com/dqzaexxpess/brod/releases).
+
+---
+
+## 0.5.1 (русский)
+
+Выпуск по жалобам и замерам после 0.5.0: «только зарубеж» в списке узлов, WARP быстрее приходит в себя при смене сети и режима, полный диагностический отчёт и новые приёмы обхода DPI и QUIC.
+
+### Новое
+- **«Только зарубежные узлы»** (Настройки → Подключение): узлы с выходом в России, Украине и Белоруссии не показываются в списке и не выбираются автоматикой. Страна известна у проверенных узлов; свои серверы, избранные и закреплённые остаются.
+- **Диагностический отчёт стал полным:** процесс и память, активный выход (протокол, страна), WARP подробно (транспорт, профиль, давность последнего успеха и падения, число сетей с запомненным профилем), правила и цели без адресов, страны выхода, последние события и хвост журнала. На Android добавлены версия, разрешения, «Постоянный VPN», экономию трафика, экран. Адреса, имена и секреты по-прежнему не попадают в отчёт.
+- **Обход DPI:** случайные поля и имя в ложном ClientHello (`fake_mods`: `rnd`, `rndsni`), срочный байт после первого куска (`oob`, Linux и Android), пресеты `fake-ttl-rnd` и `oob-sni`, в подборе больше значений TTL (2, 3, 5, 6, 8, 10, 12). Профиль, подобранный под сеть, запоминается и возвращается в правило при возврате в эту сеть.
+- **QUIC Opener:** режимы «Авто Initial» и «Вкл Initial»: приманка настоящий защищённый Initial QUIC v1 с безобидным именем сайта (проверено по векторам RFC 9001). Они входят в замер `brodctl quic test`.
+
+### WARP
+- В сети без запомненного профиля больше не остаётся профиль, подобранный под прежнюю сеть: возврат к умолчанию, при отсутствии ответа подбор.
+- Автоподбор, выключенный выбором режима «WireGuard», включается обратно при переходе на другой режим.
+- Запись о падении WARP хранится в базе: после перезапуска ядро или brodd стартует с отключённой цепочкой, если WARP только что не отвечал, и не строит узлы через мёртвый WARP.
+- После ручной смены транспорта запомненный профиль, на котором WARP лёг, забывается через 3 минуты, а не 10.
+- В сетях с белыми списками оператора и без выхода подбор и сброс профиля не запускаются (раньше гоняли ядро по кругу).
+- Повторное падение WARP больше не пишет ошибку «duplicate outbound tag».
+
+### Скорость и надёжность
+- Круг проверок узлов обрывается через 300 мс после остановки ядра, отбор кандидатов прерывается по отмене: переключения режима WARP не ждут тяжёлый круг на большой базе.
+- Сбои записи флагов своих серверов и запасных узлов цели попадают в журнал.
+
+---
+
+## 0.5.1 (English)
+
+A release driven by feedback and measurements after 0.5.0: "foreign only" in the node list, WARP recovers faster after a network or mode change, a complete diagnostic report and new DPI and QUIC techniques.
+
+### New
+- **Foreign nodes only** (Settings → Connection): nodes that exit in Russia, Ukraine and Belarus are hidden from the list and never picked automatically. The country is known for checked nodes; your own servers, favourites and pinned nodes stay.
+- **A complete diagnostic report:** process and memory, the active exit (protocol, country), WARP in detail (transport, profile, age of the last success and failure, networks with a remembered profile), rules and targets without addresses, exit countries, recent events and the log tail. On Android: version, permissions, Always-on VPN, data saver, screen. Addresses, names and secrets still stay out of the report.
+- **DPI bypass:** random fields and name in the fake ClientHello (`fake_mods`: `rnd`, `rndsni`), an urgent byte after the first piece (`oob`, Linux and Android), presets `fake-ttl-rnd` and `oob-sni`, more TTL values in the tuner (2, 3, 5, 6, 8, 10, 12). The profile tuned for a network is remembered and written back to the rule when you return to that network.
+- **QUIC Opener:** "Auto Initial" and "On Initial" modes: the decoy is a genuine protected QUIC v1 Initial with a harmless site name (checked against the RFC 9001 vectors). They are part of the `brodctl quic test` measurement.
+
+### WARP
+- A network without a remembered profile no longer keeps the profile tuned for the previous one: back to defaults, then a tuning run if there is no answer.
+- Auto-tuning switched off by choosing the "WireGuard" mode is switched back on when you move to another mode.
+- The record of a WARP failure is kept in the database: after a core or brodd restart the chain starts disabled if WARP has just been silent, instead of building nodes through a dead WARP.
+- After a manual transport change, a remembered profile on which WARP went down is dropped after 3 minutes instead of 10.
+- On carrier whitelist networks and networks with no way out, tuning and profile reset do not run (they used to restart the core in a loop).
+- A repeated WARP failure no longer logs a "duplicate outbound tag" error.
+
+### Speed and reliability
+- The node check round gives up 300 ms after the core stops, and candidate selection stops on cancel: a WARP mode switch no longer waits for a heavy round on a big database.
+- Failed writes of own-server flags and of a target's fallbacks are logged.
 
 ---
 

@@ -108,7 +108,7 @@ func (c *Core) liveStandby(ctx context.Context, from string) []Candidate {
 		log.Printf("горячий резерв: устарел, поиск с нуля")
 		return nil
 	}
-	recs, err := c.st.Nodes(store.NodeFilter{IDs: ids, OnlyPresent: true, HideInsecure: c.hideInsecure()})
+	recs, err := c.st.Nodes(store.NodeFilter{IDs: ids, OnlyPresent: true, HideInsecure: c.hideInsecure(), ExcludeCountries: c.excludeCountries()})
 	if err != nil {
 		return nil
 	}

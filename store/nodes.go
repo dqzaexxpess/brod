@@ -124,8 +124,11 @@ type NodeFilter struct {
 	Class             string
 	IncludeNoSecurity bool // security=none по умолчанию скрыты (P6)
 	HideInsecure      bool // allowInsecure по умолчанию показываются с предупреждением; true скрывает их
-	WithOpts          bool // загружать Opts (тяжёлое поле)
-	Limit             int  // 0 = без ограничения
+	// ExcludeCountries — коды стран выхода (ISO alpha-2), узлы которых скрываются. Страна известна лишь у проверенных узлов; свои серверы,
+	// избранные и закреплённые не скрываются.
+	ExcludeCountries []string
+	WithOpts         bool // загружать Opts (тяжёлое поле)
+	Limit            int  // 0 = без ограничения
 }
 
 const nodeCols = `n.id,n.cls,n.proto,n.endpoint,n.server,n.port,n.notes,n.insecure,n.no_security,n.favorite,n.pinned,n.first_seen,n.last_seen,
@@ -185,6 +188,13 @@ func (s *Store) Nodes(f NodeFilter) ([]NodeRec, error) {
 	}
 	if f.HideInsecure {
 		where = append(where, "(n.insecure=0 OR n.favorite=1 OR n.pinned=1)")
+	}
+	if len(f.ExcludeCountries) > 0 {
+		where = append(where, "(n.favorite=1 OR n.pinned=1 OR EXISTS(SELECT 1 FROM node_sources ns WHERE ns.node=n.id AND ns.present=1 AND ns.source=?) OR NOT EXISTS(SELECT 1 FROM exit_info e WHERE e.node=n.id AND upper(e.country) IN ("+placeholders(len(f.ExcludeCountries))+")))")
+		args = append(args, OwnSource)
+		for _, cc := range f.ExcludeCountries {
+			args = append(args, strings.ToUpper(cc))
+		}
 	}
 	q := "SELECT " + cols + " FROM nodes n"
 	if len(where) > 0 {

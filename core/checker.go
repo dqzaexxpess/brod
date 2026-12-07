@@ -54,6 +54,12 @@ type CheckOptions struct {
 // pickCandidates отбирает узлы для проверки: сначала избранные и запасные, дальше по истории и априорной доле успеха класса.
 // Активный узел проверяется отдельно (по живому outbound'у), скрытые политикой P6 узлы не проверяются.
 func (c *Core) pickCandidates(netID string, opt CheckOptions, now time.Time) ([]store.NodeRec, error) {
+	return c.pickCandidatesCtx(context.Background(), netID, opt, now)
+}
+
+// pickCandidatesCtx — pickCandidates, который обрывается по отмене: обход всех узлов на большой базе (сотни тысяч записей) занимает секунды,
+// и остановка ядра ждала его целиком.
+func (c *Core) pickCandidatesCtx(ctx context.Context, netID string, opt CheckOptions, now time.Time) ([]store.NodeRec, error) {
 	if len(opt.IDs) > 0 {
 		return c.nodesByIDs(opt.IDs)
 	}
@@ -98,6 +104,9 @@ func (c *Core) pickCandidates(netID string, opt CheckOptions, now time.Time) ([]
 	v6 := hostIPv6()
 	top := newTopK(limit)
 	for i := range lites {
+		if i&0x3ff == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		n := &lites[i]
 		if n.ID == active {
 			continue
@@ -209,6 +218,20 @@ func (c *Core) hideInsecure() bool {
 	return ok && v == "1"
 }
 
+// SetForeignOnly — «только зарубеж»: узлы с выходом в России, Украине и Белоруссии скрыты из списка и не выбираются автоматикой (1 или 0).
+const SetForeignOnly = "nodes.foreign_only"
+
+// excludeCountries возвращает страны, узлы которых скрыты настройкой SetForeignOnly (nil, если она выключена).
+func (c *Core) excludeCountries() []string {
+	if v, ok, _ := c.st.Setting(SetForeignOnly); ok && v == "1" {
+		return []string{"RU", "UA", "BY"}
+	}
+	return nil
+}
+
+// checkCancelGrace: сколько после отмены круг ждёт пробы, которые ещё в полёте.
+const checkCancelGrace = 300 * time.Millisecond
+
 // CheckNow запускает круг проверок. Параллельность ограничена CheckParallel; результаты пишутся в базу пачками.
 // Одновременно идёт один круг (повторный вызов возвращает ErrBusy).
 func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string) (CheckReport, error) {
@@ -220,7 +243,7 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 	defer c.nodeCheckActive.Store(false)
 	start := c.cfg.Now()
 	rep := CheckReport{NetID: c.netKey()}
-	cands, err := c.pickCandidates(rep.NetID, opt, start)
+	cands, err := c.pickCandidatesCtx(ctx, rep.NetID, opt, start)
 	if err != nil {
 		return rep, err
 	}
@@ -229,9 +252,10 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 	defer c.act.update(func(a *Activity) { a.Checking = false })
 
 	var (
-		repMu sync.Mutex
-		rowMu sync.Mutex
-		rows  []store.Row
+		repMu     sync.Mutex
+		abandoned bool // круг оборван остановкой: опоздавшие проверки в отчёт и в базу уже не пишут
+		rowMu     sync.Mutex
+		rows      []store.Row
 	)
 	flush := func(force bool) {
 		rowMu.Lock()
@@ -263,6 +287,10 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 				c.noteRoundResult(results, &roundChecked, &roundOK, &roundTimeout)
 			}
 			repMu.Lock()
+			if abandoned {
+				repMu.Unlock()
+				return
+			}
 			canceled := false
 			for _, r := range results {
 				switch {
@@ -311,7 +339,21 @@ func (c *Core) CheckNow(ctx context.Context, opt CheckOptions, initiator string)
 			flush(false)
 		}(n)
 	}
-	wg.Wait()
+	// драйвер узла (WireGuard, QUIC) иногда не отпускает DialContext при отмене: при остановке ядра ждать такую пробу до её таймаута нельзя
+	// (переключение WARP стояло до 4,8 с, а то и до двух минут), поэтому после отмены даём пробам короткий срок и бросаем опоздавших
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		select {
+		case <-done:
+		case <-time.After(checkCancelGrace):
+		}
+	}
+	repMu.Lock()
+	abandoned = true
+	repMu.Unlock()
 	flush(true)
 	rep.Took = c.cfg.Now().Sub(start)
 	massNote := ""

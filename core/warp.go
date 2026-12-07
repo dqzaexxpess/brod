@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,9 +90,88 @@ func (c *Core) warpMemoSet(f func(*warpMemoRec)) {
 	k := c.warpMemoKey()
 	warpMemo.Lock()
 	r := warpMemo.m[k]
+	prev := r
 	f(&r)
 	warpMemo.m[k] = r
 	warpMemo.Unlock()
+	// на диск — чтобы запись пережила перезапуск brodd; успехи пишутся редко (проверка идёт каждые секунды), падение — сразу
+	if r.downAt != prev.downAt || r.okAt.Sub(prev.okAt) >= warpMemoSaveEvery {
+		go c.warpMemoSave(c.cfg.NetID(), r)
+	}
+}
+
+// warpMemoSaveEvery: как часто запись об успехе WARP сохраняется в базу.
+const warpMemoSaveEvery = 5 * time.Minute
+
+// warpMemoSettingKey — ключ настройки с записью о WARP для сети (в базе только хэш идентификатора: он содержит адрес шлюза).
+func warpMemoSettingKey(netID string) string {
+	h := sha1.Sum([]byte(netID))
+	return "warp.memo." + hex.EncodeToString(h[:6])
+}
+
+func (c *Core) warpMemoSave(netID string, r warpMemoRec) {
+	if !warpNetUsable(netID) {
+		return
+	}
+	_ = c.st.SetSetting(warpMemoSettingKey(netID), strconv.FormatInt(r.okAt.Unix(), 10)+","+strconv.FormatInt(r.downAt.Unix(), 10))
+}
+
+// warpMemoLoad читает сохранённую запись о WARP для сети (нулевая, если её нет или она не разобралась).
+func (c *Core) warpMemoLoad(netID string) warpMemoRec {
+	var r warpMemoRec
+	v, ok, _ := c.st.Setting(warpMemoSettingKey(netID))
+	if !ok {
+		return r
+	}
+	a, b, found := strings.Cut(v, ",")
+	if !found {
+		return r
+	}
+	if sec, err := strconv.ParseInt(a, 10, 64); err == nil && sec > 0 {
+		r.okAt = time.Unix(sec, 0)
+	}
+	if sec, err := strconv.ParseInt(b, 10, 64); err == nil && sec > 0 {
+		r.downAt = time.Unix(sec, 0)
+	}
+	return r
+}
+
+// warpDownMemoWindow: насколько свежим должно быть падение WARP на сети, чтобы новое ядро (в том числе после перезапуска brodd) стартовало
+// с отключённой цепочкой, не дожидаясь двух новых провалов.
+const warpDownMemoWindow = time.Hour
+
+// warpRestoreDown вызывается при старте ядра: если для этой сети записано падение WARP и после него успехов не было, цепочка стартует
+// отключённой (включат её два успеха подряд в warpCheck). Иначе новое ядро первые секунды строит цепочку через мёртвый WARP, и узлы выглядят мёртвыми.
+func (c *Core) warpRestoreDown() {
+	if !c.warpOn {
+		return
+	}
+	netID := c.cfg.NetID()
+	if !warpNetUsable(netID) {
+		return
+	}
+	k := c.warpMemoKey()
+	warpMemo.Lock()
+	r, have := warpMemo.m[k]
+	if !have {
+		warpMemo.Unlock()
+		r = c.warpMemoLoad(netID)
+		warpMemo.Lock()
+		if cur, ok := warpMemo.m[k]; ok {
+			r = cur
+		} else if !r.okAt.IsZero() || !r.downAt.IsZero() {
+			warpMemo.m[k] = r
+		}
+	}
+	warpMemo.Unlock()
+	if r.downAt.IsZero() || r.okAt.After(r.downAt) || time.Since(r.downAt) >= warpDownMemoWindow {
+		return
+	}
+	if v, ok, _ := c.st.Setting(SetViaWarp); ok && v == "0" {
+		return
+	}
+	c.warpDown.Store(true)
+	log.Printf("WARP: на этой сети он не отвечал %d мин назад, цепочка стартует отключённой до двух успешных проверок", int(time.Since(r.downAt).Minutes()))
 }
 
 // warpDownMinutes: сколько полных минут WARP признан упавшим (0, если не упал или признак поставлен только что).
@@ -245,6 +327,12 @@ func (c *Core) rechainActive() {
 		return
 	}
 	newTag := NodeTag(id) + "-d"
+	if oldTag == newTag {
+		// узел уже перерегистрирован напрямую при прошлом падении WARP и обратно в цепочку не возвращался: обходить нечего
+		// (раньше здесь шла повторная регистрация под тем же тегом и каждое падение WARP писало ошибку «duplicate outbound tag»)
+		c.resetHealth()
+		return
+	}
 	raw, err := c.nodeOutboundJSON(rec, newTag, false)
 	if err != nil {
 		return

@@ -21,17 +21,17 @@ const SetQUICOpener = "quic.opener"
 
 func quicOpenerSetting(v string) error {
 	switch v {
-	case engine.OpenerOff, engine.OpenerAuto, engine.OpenerOn, engine.OpenerAutoV2, engine.OpenerOnV2:
+	case engine.OpenerOff, engine.OpenerAuto, engine.OpenerOn, engine.OpenerAutoV2, engine.OpenerOnV2, engine.OpenerAutoInit, engine.OpenerOnInit:
 		return nil
 	}
-	return fmt.Errorf("%w: допустимо off | auto | on | auto_v2 | on_v2", ErrInvalid)
+	return fmt.Errorf("%w: допустимо off | auto | on | auto_v2 | on_v2 | auto_init | on_init", ErrInvalid)
 }
 
 // Форма приманки (патч движка 0015); всё необязательно, «0» или пусто — поведение по умолчанию. Меняются перезапуском ядра, как quic.opener.
 // Подобрать значения можно замером на своей сети: brodctl quic test (quictest.go), он же применяет лучший вариант.
 const (
 	SetQUICOpenerCount = "quic.opener_count" // сколько приманок слать перед рукопожатием: 0 (одна) или 1..8
-	SetQUICOpenerLen   = "quic.opener_len"   // длина приманки v2 в байтах: 0 (1200) или 32..1472; действует только в режимах auto_v2 и on_v2
+	SetQUICOpenerLen   = "quic.opener_len"   // длина приманки v2 в байтах: 0 (1200) или 32..1472; действует только в режимах auto_v2, on_v2, auto_init и on_init (у init не меньше 1200)
 	SetQUICOpenerTTL   = "quic.opener_ttl"   // TTL приманок: 0 (обычный) или 1..255; малое значение истекает по дороге, сервер приманку не видит
 )
 

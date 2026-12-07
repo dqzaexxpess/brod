@@ -213,8 +213,8 @@ func (c *Core) ImportBackup(b Backup, initiator string) (BackupReport, error) {
 			rep.Skipped = append(rep.Skipped, "сервер "+n.Server+": "+err.Error())
 			continue
 		}
-		_ = c.st.SetNodeFlag(n.ID, store.FlagPinned, true)
-		_ = c.st.SetNodeFlag(n.ID, store.FlagFavorite, true)
+		warnFlag(c.st.SetNodeFlag(n.ID, store.FlagPinned, true))
+		warnFlag(c.st.SetNodeFlag(n.ID, store.FlagFavorite, true))
 		rep.Own++
 	}
 	for id, l := range b.Labels {

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,7 +66,7 @@ func (c *Core) Nodes(q NodesQuery) ([]NodeView, error) {
 		return nil, err
 	}
 	filter := store.NodeFilter{OnlyPresent: false, FavoritesOnly: q.FavoritesOnly, Source: q.Source, Class: q.Class,
-		IncludeNoSecurity: q.IncludeNoSec, HideInsecure: c.hideInsecure()}
+		IncludeNoSecurity: q.IncludeNoSec, HideInsecure: c.hideInsecure(), ExcludeCountries: c.excludeCountries()}
 	var recs []store.NodeRec
 	if q.Limit <= 0 {
 		if recs, err = c.st.Nodes(filter); err != nil {
@@ -295,6 +296,7 @@ var settingRules = map[string]func(string) error{
 	SetAvoidRU:               boolSetting,
 	SetNotifyLevel:           notifyLevelSetting,
 	"security.hide_insecure": boolSetting,
+	SetForeignOnly:           boolSetting,
 	SetViaWarp:               boolSetting,
 	SetOTASources:            boolSetting,
 	SetUpdateCheck:           boolSetting,
@@ -311,6 +313,7 @@ var settingRules = map[string]func(string) error{
 	SetProxyLAN:              boolSetting,
 	SetAppsMode:              appsModeSetting,
 	SetWarpAuto:              boolSetting,
+	SetWarpAutoOffByMode:     boolSetting,
 	SetWarpEndpoint:          warpEndpointSetting,
 	SetWarpPort:              warpPortSetting,
 	SetWarpMask:              warpMaskSetting,
@@ -568,6 +571,9 @@ func (c *Core) SetSetting(key, val, initiator string) error {
 	}
 	if isWarpProfileKey(key) {
 		_ = c.st.SetSetting(SetWarpProfileSource, "") // задано пользователем, не автоматикой
+	}
+	if key == SetWarpTransport {
+		_ = c.st.SetSetting(warpManualAtKey, strconv.FormatInt(time.Now().Unix(), 10)) // после ручной смены транспорта запомненный профиль судится быстрее
 	}
 	c.bus.Publish(store.Event{Kind: EvSetting, Initiator: initiator, Detail: key + "=" + val})
 	return nil

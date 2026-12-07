@@ -105,7 +105,7 @@ type QUICTestReport struct {
 // QUICSettingsOf — значения настроек quic.* для варианта (нули — «по умолчанию»).
 func QUICSettingsOf(o engine.OpenerOptions) map[string]string {
 	length := o.Length
-	if o.Mode != engine.OpenerAutoV2 && o.Mode != engine.OpenerOnV2 {
+	if !o.HasLength() {
 		length = 0
 	}
 	if o.Mode == engine.OpenerOff {
@@ -191,7 +191,7 @@ func (c *Core) quicAttempt(ctx context.Context, o engine.OpenerOptions, rec stor
 // quicCandidates выбирает узлы замера: hysteria2/tuic (без Salamander и цепочек), избранные и живые в этой сети первыми, затем недавние;
 // узлы с одним и тем же сервером не повторяются. В сети, где QUIC режут, такие узлы в этой сети не «живые» — поэтому живость лишь повышает порядок.
 func (c *Core) quicCandidates(limit int) ([]store.NodeRec, error) {
-	recs, err := c.st.Nodes(store.NodeFilter{OnlyPresent: true, WithOpts: true, HideInsecure: c.hideInsecure()})
+	recs, err := c.st.Nodes(store.NodeFilter{OnlyPresent: true, WithOpts: true, HideInsecure: c.hideInsecure(), ExcludeCountries: c.excludeCountries()})
 	if err != nil {
 		return nil, err
 	}

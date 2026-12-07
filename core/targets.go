@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -675,7 +676,9 @@ func (c *Core) saveTargetFallbacks(id string, cands []string) {
 		return
 	}
 	sel.Fallbacks = append([]string(nil), cands...)
-	_ = c.st.SetSelection(sel)
+	if err := c.st.SetSelection(sel); err != nil {
+		log.Printf("цель %s: запасные узлы не сохранены: %v", id, err)
+	}
 }
 
 // verifyTargetCandidates подбирает до want кандидатов, проходящих проверку цели прямо сейчас: сначала direct (если разрешён и

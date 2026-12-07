@@ -542,3 +542,73 @@ func TestWarpProfileConf(t *testing.T) {
 		t.Fatalf("без аккаунта: %v", err)
 	}
 }
+
+// Новое ядро на сети, где WARP только что был признан упавшим, стартует с отключённой цепочкой; запись переживает перезапуск процесса (она в базе).
+func TestWarpRestoreDownFromMemo(t *testing.T) {
+	c := rawWarpCore(t, newTCheck(), nil)
+	if c.warpDown.Load() {
+		t.Fatal("без записи о падении цепочка не отключена")
+	}
+	c.warpRestoreDown()
+	if c.warpDown.Load() {
+		t.Fatal("без записи о падении цепочка не должна отключаться")
+	}
+	c.warpMemoSet(func(m *warpMemoRec) {
+		m.okAt = time.Now().Add(-time.Minute)
+		m.downAt = time.Now().Add(-30 * time.Second)
+	})
+	c.warpRestoreDown()
+	if !c.warpDown.Load() {
+		t.Fatal("падение свежее и после него успехов нет: цепочка должна стартовать отключённой")
+	}
+	// успех после падения: старт обычный
+	c.warpDown.Store(false)
+	c.warpMemoSet(func(m *warpMemoRec) { m.okAt = time.Now() })
+	c.warpRestoreDown()
+	if c.warpDown.Load() {
+		t.Fatal("после падения был успех: цепочка не должна отключаться")
+	}
+	// запись читается из базы (перезапуск brodd: память пуста)
+	want := warpMemoRec{okAt: time.Unix(1893456000, 0), downAt: time.Unix(1893456100, 0)}
+	c.warpMemoSave(c.cfg.NetID(), want)
+	got := c.warpMemoLoad(c.cfg.NetID())
+	if !got.okAt.Equal(want.okAt) || !got.downAt.Equal(want.downAt) {
+		t.Fatalf("запись из базы: %+v, ждали %+v", got, want)
+	}
+}
+
+// Повторное падение WARP, когда активный узел уже перерегистрирован напрямую, не даёт ошибки «duplicate outbound tag» (замер на телефоне 06.12).
+func TestRechainActiveTwiceIsQuiet(t *testing.T) {
+	lv := &liveness{ok: true}
+	c := rawWarpCore(t, newTCheck(), func(cfg *Config) { cfg.WarpLiveness = lv.fn })
+	id := addVless(t, c, "twice")
+	if err := c.Connect(id, "user"); err != nil {
+		t.Fatal(err)
+	}
+	c.rechainActive()
+	tag := c.reg[id]
+	if !strings.HasSuffix(tag, "-d") {
+		t.Fatalf("после первого обхода тег %q без суффикса", tag)
+	}
+	evs, _ := c.LastEvents(50)
+	before := 0
+	for _, e := range evs {
+		if e.Kind == EvError {
+			before++
+		}
+	}
+	c.rechainActive()
+	if c.reg[id] != tag {
+		t.Fatalf("тег изменился: %q → %q", tag, c.reg[id])
+	}
+	evs, _ = c.LastEvents(50)
+	after := 0
+	for _, e := range evs {
+		if e.Kind == EvError {
+			after++
+		}
+	}
+	if after != before {
+		t.Fatal("второй обход записал ошибку")
+	}
+}

@@ -32,6 +32,8 @@ type DesyncRule struct {
 	Fooling    string   `json:"fooling,omitempty"`      // ttl (Linux и Android без root) | md5sig (Linux; на Android зависит от ядра и там не предлагается) | badsum | badseq (сырые сокеты); пусто — без ложного пакета
 	FakeTTL    int      `json:"fake_ttl,omitempty"`     // TTL ложного пакета и первого куска disorder; 0 — по умолчанию движка (4)
 	FakeSNI    string   `json:"fake_sni,omitempty"`     // имя в ложном пакете; пусто — www.google.com
+	FakeMods   []string `json:"fake_mods,omitempty"`    // rnd (случайные random и session id в ложном пакете) | rndsni (случайное имя вместо fake_sni); только вместе с ложным пакетом
+	OOB        bool     `json:"oob,omitempty"`          // один срочный байт (MSG_OOB) после первого куска: сервер его отбрасывает, DPI видит лишний байт в ClientHello; Linux и Android
 	PauseMinMS int      `json:"pause_min_ms,omitempty"` // пауза между кусками, мс; только минимум — фиксированная пауза
 	PauseMaxMS int      `json:"pause_max_ms,omitempty"`
 }
@@ -52,7 +54,10 @@ var desyncPresets = []DesyncPreset{
 	{Name: "split-sni", Title: "Разрез ClientHello на имени сайта", Rule: DesyncRule{Profile: DesyncCustom, Split: []string{"2", "sni_mid"}}},
 	{Name: "disorder-midsld", Title: "Первый кусок позже второго (разрез в середине домена второго уровня)", Rule: DesyncRule{Profile: DesyncCustom, Split: []string{"midsld"}, Disorder: true, FakeTTL: 4}},
 	{Name: "fake-ttl", Title: "Ложный ClientHello с коротким TTL, затем разрез", Rule: DesyncRule{Profile: DesyncCustom, Split: []string{"sni_end", "sni_end+3"}, Fooling: "ttl", FakeTTL: 4, FakeSNI: "www.google.com"}, Platforms: []string{"linux", "android"}},
+	{Name: "fake-ttl-rnd", Title: "Ложный ClientHello со случайными полями и именем, TTL 4, затем разрез", Rule: DesyncRule{Profile: DesyncCustom, Split: []string{"sni_end", "sni_end+3"}, Fooling: "ttl", FakeTTL: 4, FakeMods: []string{"rnd", "rndsni"}}, Platforms: []string{"linux", "android"}},
 	{Name: "fake-md5sig", Title: "Ложный ClientHello с подписью TCP-MD5, затем разрез", Rule: DesyncRule{Profile: DesyncCustom, Split: []string{"sni_end", "sni_end+3"}, Fooling: "md5sig", FakeSNI: "www.google.com"}, Platforms: []string{"linux"}},
+	// срочный байт опаснее остальных (сервер, читающий его в поток, оборвёт соединение): последний в переборе, по умолчанию не выбирается
+	{Name: "oob-sni", Title: "Срочный байт после первого куска, разрез в имени сайта", Rule: DesyncRule{Profile: DesyncCustom, Split: []string{"3", "sni_mid"}, OOB: true}, Platforms: []string{"linux", "android"}},
 }
 
 // DesyncCandidates — пресеты, которые имеет смысл пробовать на платформе goos, в порядке перебора. Для автоподбора (отдельная фича): он
@@ -88,6 +93,7 @@ func containsString(list []string, s string) bool {
 var (
 	desyncPointRe  = regexp.MustCompile(`^([1-9][0-9]{0,4}|(sni_start|sni_mid|sni_end|midsld|sni_ext|ext_start)([+-][0-9]{1,4})?)$`)
 	desyncFoolings = map[string]bool{"ttl": true, "md5sig": true, "badsum": true, "badseq": true}
+	desyncFakeMods = map[string]bool{"rnd": true, "rndsni": true}
 )
 
 const (
@@ -151,6 +157,29 @@ func (d *DesyncRule) validate(goos string) error {
 			return fmt.Errorf("desync: имя в ложном пакете: нужно имя сайта вроде www.example.com")
 		}
 	}
+	if len(d.FakeMods) > 0 {
+		if d.Fooling == "" {
+			return fmt.Errorf("desync: изменения ложного пакета (fake_mods) задаются только вместе со способом ложного пакета")
+		}
+		seen := map[string]bool{}
+		for i, m := range d.FakeMods {
+			m = strings.ToLower(strings.TrimSpace(m))
+			d.FakeMods[i] = m
+			if !desyncFakeMods[m] {
+				return fmt.Errorf("desync: изменение ложного пакета %q: нужно rnd или rndsni", m)
+			}
+			if seen[m] {
+				return fmt.Errorf("desync: изменение ложного пакета %q указано дважды", m)
+			}
+			seen[m] = true
+		}
+		if seen["rndsni"] && d.FakeSNI != "" {
+			return fmt.Errorf("desync: rndsni заменяет имя в ложном пакете: задайте что-то одно")
+		}
+	}
+	if d.OOB && goos != "linux" && goos != "android" {
+		return fmt.Errorf("desync: срочный байт (oob) работает только на Linux и Android")
+	}
 	if d.PauseMinMS < 0 || d.PauseMaxMS < 0 || d.PauseMinMS > maxDesyncPauseMS || d.PauseMaxMS > maxDesyncPauseMS {
 		return fmt.Errorf("desync: пауза от 0 до %d мс", maxDesyncPauseMS)
 	}
@@ -161,7 +190,7 @@ func (d *DesyncRule) validate(goos string) error {
 }
 
 func (d *DesyncRule) hasCustomFields() bool {
-	return len(d.Split) > 0 || d.Disorder || d.Fooling != "" || d.FakeTTL != 0 || d.FakeSNI != "" || d.PauseMinMS != 0 || d.PauseMaxMS != 0
+	return len(d.Split) > 0 || d.Disorder || d.Fooling != "" || d.FakeTTL != 0 || d.FakeSNI != "" || len(d.FakeMods) > 0 || d.OOB || d.PauseMinMS != 0 || d.PauseMaxMS != 0
 }
 
 // resolved возвращает набор полей, который уйдёт в движок: для auto — пресет (заданный или первый кандидат платформы), для custom — сами поля;
@@ -210,6 +239,12 @@ func (d *DesyncRule) engineObject(goos string) map[string]any {
 	}
 	if r.FakeSNI != "" {
 		o["fake_sni"] = r.FakeSNI
+	}
+	if len(r.FakeMods) > 0 {
+		o["fake_mods"] = r.FakeMods
+	}
+	if r.OOB {
+		o["oob"] = true
 	}
 	if r.PauseMinMS != 0 {
 		o["pause_min_ms"] = r.PauseMinMS

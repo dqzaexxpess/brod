@@ -48,8 +48,8 @@ func (c *Core) AddOwn(text, initiator string) (OwnReport, error) {
 		return rep, err
 	}
 	for _, n := range nodes {
-		_ = c.st.SetNodeFlag(n.ID, store.FlagPinned, true)
-		_ = c.st.SetNodeFlag(n.ID, store.FlagFavorite, true)
+		warnFlag(c.st.SetNodeFlag(n.ID, store.FlagPinned, true))
+		warnFlag(c.st.SetNodeFlag(n.ID, store.FlagFavorite, true))
 		rep.IDs = append(rep.IDs, n.ID)
 		if had[n.ID] {
 			rep.Duplicates++

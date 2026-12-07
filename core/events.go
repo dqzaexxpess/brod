@@ -15,6 +15,7 @@ const (
 	EvRefresh       = "refresh"        // подписки обновлены
 	EvDegraded      = "degraded"       // активный узел деградирует
 	EvWarpDown      = "warp-down"      // WARP не отвечает: цепочка через него отключена, активный узел перерегистрирован напрямую
+	EvDesyncNet     = "desync-net"     // сеть сменилась: в правило обхода DPI записан профиль, подобранный для неё
 	EvWarpUp        = "warp-up"        // WARP снова отвечает: новые подключения опять идут цепочкой
 	EvAutoSwap      = "auto-swap"      // активный узел заменён автоматически (настройка degrade.action=auto)
 	EvRecovered     = "recovered"      // активный узел снова в порядке
