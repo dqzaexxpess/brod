@@ -79,6 +79,26 @@ void main() {
     m.dispose();
   });
 
+  testWidgets('«Узлов за один круг проверки»: диалог проверяет диапазон и пишет настройку', (tester) async {
+    final m = await _pump(tester, const Size(1200, 800));
+    await tester.tap(find.text('Узлы и источники'));
+    await tester.pumpAndSettle();
+    expect(find.text('200 (по умолчанию)'), findsOneWidget);
+    await tester.tap(find.text('Узлов за один круг проверки'));
+    await tester.pumpAndSettle();
+    final field = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+    await tester.enterText(field, '10');
+    await tester.tap(find.text('Сохранить'));
+    await tester.pump();
+    expect(find.textContaining('Число от 50 до 2000'), findsOneWidget, reason: 'значение ниже 50 отклоняется');
+    expect((m.api as _Api).puts, isEmpty, reason: 'недопустимое значение не отправлено');
+    await tester.enterText(field, '500');
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    expect((m.api as _Api).puts, contains('check.batch=500'));
+    m.dispose();
+  });
+
   testWidgets('поиск: находит настройку по синониму и ведёт в её раздел', (tester) async {
     final m = await _pump(tester, const Size(420, 900));
     await tester.enterText(find.byType(SearchBar), 'телевизор');

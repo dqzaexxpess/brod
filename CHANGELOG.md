@@ -1,8 +1,26 @@
 # История изменений / Changelog
 
-Полный список изменений 0.5.1 (русский, затем English). Короткое описание выпуска: страница релиза. Прежние версии: [Releases](https://github.com/dqzaexxpess/brod/releases).
+Полный список изменений 0.5.2 (русский, затем English). Короткое описание выпуска: страница релиза. Прежние версии: [Releases](https://github.com/dqzaexxpess/brod/releases).
 
-Full list of changes in 0.5.1 (Russian first, English below). Short summary: release page. Earlier versions: [Releases](https://github.com/dqzaexxpess/brod/releases).
+Full list of changes in 0.5.2 (Russian first, English below). Short summary: release page. Earlier versions: [Releases](https://github.com/dqzaexxpess/brod/releases).
+
+---
+
+## 0.5.2 (русский)
+
+Короткий выпуск по отзыву в Telegram: ручная настройка размера круга проверки узлов.
+
+### Новое
+- **Узлов за один круг проверки** (Настройки → Узлы и источники): настройка `check.batch` поднимает или опускает число узлов, проверяемых за один плановый круг (было жёстко 200). У кого в базе десятки и сотни тысяч узлов из многих источников, а устройство мощнее — круг можно расширить (до 2000), чтобы быстрее добирался до непроверенного хвоста базы; и наоборот, сузить на слабом устройстве или медленном интернете.
+
+---
+
+## 0.5.2 (English)
+
+A short release from Telegram feedback: a manual setting for the node-check round size.
+
+### New
+- **Nodes per check round** (Settings → Nodes & sources): the `check.batch` setting raises or lowers how many nodes are probed in one scheduled round (previously hardcoded at 200). If your database holds tens or hundreds of thousands of nodes from many sources and your device is capable, you can now raise it (up to 2000) so the round reaches the unchecked tail of the database faster; lower it on a weaker device or slow connection.
 
 ---
 

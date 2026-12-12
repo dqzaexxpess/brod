@@ -90,7 +90,7 @@ func (c *Core) pickCandidatesCtx(ctx context.Context, netID string, opt CheckOpt
 	}
 	limit := opt.Limit
 	if limit <= 0 {
-		limit = c.cfg.CheckBatch
+		limit = c.checkBatchNow()
 	}
 	var wl *mobile.Lists // белые списки операторов: только в мобильной сети
 	if isMobileNet(c.cfg.NetID()) {

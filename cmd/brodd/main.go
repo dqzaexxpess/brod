@@ -33,7 +33,7 @@ import (
 	"brod/supervisor"
 )
 
-// version: номер сборки и платформа (0.5.1-linux, 0.5.1-windows; у Android ядро в приложении называет себя 0.5.1-android). Подменяется при сборке: -ldflags "-X main.version=…".
+// version: номер сборки и платформа (0.5.2-linux, 0.5.2-windows; у Android ядро в приложении называет себя 0.5.2-android). Подменяется при сборке: -ldflags "-X main.version=…".
 var version = buildinfo.Version + "-" + runtime.GOOS
 
 func main() {

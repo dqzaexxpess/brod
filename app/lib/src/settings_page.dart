@@ -151,6 +151,7 @@ class _SettingsPageState extends State<SettingsPage> {
       const SearchEntry('Мои серверы', 'nodes', 'свой сервер ссылка vless vmess trojan shadowsocks wireguard добавить вставить', id: 'own', page: true),
       const SearchEntry('Собрать цепочку прокси', 'nodes', 'цепочка хоп hop несколько узлов подряд двойной прокси каскад', id: 'chain', page: true),
       const SearchEntry('Источники подписок', 'nodes', 'подписка subscription url список узлов квота трафик срок обновить', id: 'sources', page: true),
+      const SearchEntry('Узлов за один круг проверки', 'nodes', 'сколько узлов проверять батч circle batch check.batch производительность скорость базы 200', id: 'checkbatch'),
       const SearchEntry('Проверка после обновления', 'nodes', 'проверять узлы после обновления подписок круг проверки автоматически не запускать', id: 'sources', page: true),
       const SearchEntry('Cloudflare WARP', 'nodes', 'warp варп аккаунт wireguard подбор endpoint', id: 'warp', page: true),
       const SearchEntry('Проверять узлы через WARP', 'nodes', 'warp проверка узлов цепочка', id: 'viawarp'),
@@ -503,6 +504,14 @@ class _SettingsPageState extends State<SettingsPage> {
         return [
           nav(Icons.storage_outlined, 'Мои серверы', 'Свой сервер по ссылке; всегда наверху списка', () => push(OwnPage(model: m))),
           nav(Icons.rss_feed, 'Источники подписок', m.sources.isEmpty ? 'Загрузка…' : '${m.sources.where((s) => s.enabled).length} из ${m.sources.length} включено', () => push(SourcesPage(model: m))),
+          hl('checkbatch', ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.speed_outlined),
+            title: const Text('Узлов за один круг проверки'),
+            subtitle: Text(m.checkBatch > 0 ? '${m.checkBatch} (по умолчанию 200)' : '200 (по умолчанию)'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _checkBatchDialog(context, m),
+          )),
           const SizedBox(height: 8),
           nav(Icons.cloud_outlined, 'Cloudflare WARP', 'Состояние, подбор под сеть, ручные параметры, аккаунт', () => push(WarpPage(model: m))),
           hl('viawarp', title('Проверка узлов через WARP')),
@@ -704,6 +713,53 @@ class _SettingsPageState extends State<SettingsPage> {
         ];
     }
   }
+}
+
+/// Сколько узлов проверять за один плановый круг (check.batch): больше — быстрее доходит очередь до непроверенного
+/// хвоста большой базы, но круг дольше и нагрузка выше на слабом устройстве или мобильном интернете. Пусто или 0 —
+/// умолчание демона (200).
+Future<void> _checkBatchDialog(BuildContext context, AppModel m) async {
+  final c = TextEditingController(text: m.checkBatch > 0 ? '${m.checkBatch}' : '');
+  String? err;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => AlertDialog(
+        title: const Text('Узлов за круг проверки'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Больше — быстрее доходит очередь до непроверенного хвоста большой базы, но круг дольше и нагрузка выше на слабом устройстве или мобильном интернете.'),
+          const SizedBox(height: 12),
+          TextField(
+            controller: c,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(labelText: 'Число узлов', hintText: '200', helperText: 'Пусто или 0 — по умолчанию (200); от 50 до 2000', errorText: err),
+          ),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () async {
+              final t = c.text.trim();
+              if (t.isEmpty || t == '0') {
+                Navigator.pop(ctx);
+                await m.setSetting('check.batch', '0');
+                return;
+              }
+              final n = int.tryParse(t);
+              if (n == null || n < 50 || n > 2000) {
+                setS(() => err = 'Число от 50 до 2000, или пусто для умолчания');
+                return;
+              }
+              Navigator.pop(ctx);
+              await m.setSetting('check.batch', '$n');
+            },
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 /// Экран одного раздела настроек (узкий экран).

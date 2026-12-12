@@ -329,6 +329,7 @@ var settingRules = map[string]func(string) error{
 	SetApps:                  appsSetting,
 	SetCheckAfterRefresh:     checkAfterRefreshSetting,
 	SetCheckAdaptive:         checkAdaptiveSetting,
+	SetCheckBatch:            checkBatchSetting,
 }
 
 // Per-app (Android): режим off | include (VPN только для выбранных приложений) | exclude (для всех, кроме выбранных) и список пакетов через запятую.
@@ -536,6 +537,9 @@ func (c *Core) Settings() (map[string]string, error) {
 	}
 	if _, set := all[SetCheckAdaptive]; !set {
 		out[SetCheckAdaptive] = CheckAdaptiveOff
+	}
+	if _, set := all[SetCheckBatch]; !set {
+		out[SetCheckBatch] = "0"
 	}
 	if _, set := all[SetViaWarp]; !set && c.warpOn {
 		out[SetViaWarp] = "1" // умолчание: цепочка включена, пока не выключена явно

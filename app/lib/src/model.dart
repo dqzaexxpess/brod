@@ -847,6 +847,8 @@ class AppModel extends ChangeNotifier {
   bool get foreignOnly => settings['nodes.foreign_only'] == '1'; // скрыть узлы с выходом в России, Украине и Белоруссии
   String get degradeAction => settings['degrade.action'] ?? 'notify';
   String get notifyLevel => settings['notify.level'] ?? 'important';
+  /// Узлов за один плановый круг проверки (check.batch): 0 — умолчание демона (200).
+  int get checkBatch => int.tryParse(settings['check.batch'] ?? '') ?? 0;
 
   /// Меняет настройку: новое значение видно сразу (не ждём запись и перезагрузку), при ошибке возвращается прежнее и показывается причина.
   Future<void> setSetting(String key, String value) async {

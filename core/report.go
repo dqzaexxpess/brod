@@ -235,7 +235,7 @@ func (c *Core) BuildReport(ctx context.Context, stage func(string)) (*Report, er
 	r := &Report{Generated: start.UTC(), Version: buildinfo.Version, OS: runtime.GOOS + "/" + runtime.GOARCH, Settings: map[string]string{}}
 	netID := c.cfg.NetID()
 	r.NetKind = netKind(netID)
-	for _, k := range []string{SetViaWarp, SetWarpAuto, SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, "update.check", "ota.sources", SetCheckAfterRefresh, SetCheckAdaptive} {
+	for _, k := range []string{SetViaWarp, SetWarpAuto, SetWarpEndpoint, SetWarpPort, SetWarpMask, SetWarpMTU, "update.check", "ota.sources", SetCheckAfterRefresh, SetCheckAdaptive, SetCheckBatch} {
 		if v, ok, _ := c.st.Setting(k); ok {
 			r.Settings[k] = v
 		}
